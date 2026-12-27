@@ -7,6 +7,7 @@ import { extname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
+import { tools } from "./fixtures/agent-tools.mjs";
 import { mockObsidianCli } from "./fixtures/obsidian-cli.mjs";
 import { mockSkillGit } from "./fixtures/skill-git.mjs";
 import { z } from "zod";
@@ -27,6 +28,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
   });
   const repo = new URL("../", import.meta.url).href;
   const loader = registerHooks({ resolve(specifier, context, nextResolve) {
+    if (specifier === "@getpaseo/plugin/server" && context.parentURL?.startsWith(repo) && context.parentURL.endsWith(".ts")) {
+      return nextResolve(new URL("./fixtures/agent-tools.mjs", import.meta.url).href, context);
+    }
     return nextResolve(context.parentURL?.startsWith(repo) && !context.parentURL.includes("/node_modules/") &&
       specifier.startsWith(".") && !extname(specifier) ? specifier + ".ts" : specifier, context);
   } });
@@ -54,6 +58,17 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     },
   });
   t.after(startPlugin(hooks, handlers));
+  await t.test("built-in tool inputs serialize as objects without root unions", (t) => {
+    t.diagnostic(`Checked ${tools.length} built-in tools`);
+    assert.ok(tools.some(({ name }) => name === "mailbox_manage"));
+    const failures = [];
+    for (const { name, input } of tools) {
+      const schema = z.toJSONSchema(input, { io: "input" });
+      const unions = ["oneOf", "anyOf", "allOf"].filter((key) => key in schema);
+      if (unions.length || schema.type !== "object") failures.push({ name, type: schema.type, unions });
+    }
+    assert.deepEqual(failures, []);
+  });
   const root = join(home, "plugin-data", "personal-assistants", "bots");
   const cwd = join(root, "primary", "workspace");
   const metadata = { "personal-assistants.bot-id": "primary" };

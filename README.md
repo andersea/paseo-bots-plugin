@@ -178,6 +178,12 @@ paseo plugin install "$PWD"
 
 The runtime ID is `personal-assistants`. Reload a local installation with `paseo plugin reload personal-assistants`. See [AGENTS.md](AGENTS.md) for development and verification rules.
 
+### Preventing regressions
+
+For a bug fix, reproduce the failure with a safe fixture and run the regression test against the unfixed code. Identify the shared behavior that failed and check other callers. When they share the same contract, test it at their common boundary so new callers get coverage automatically.
+
+In the pull request, include the reproduction command, the failure before the fix, the passing result and any unverified scenarios. If automation is impractical, add repeatable manual checks to the [Agent guide](docs/agent-guide.md). Ask the reviewer to check that the test catches the original failure and preserves valid behavior.
+
 ## License
 
 [MIT](LICENSE)

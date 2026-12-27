@@ -365,9 +365,11 @@ Verify in an isolated host with native timeline append and refetch, session hook
 
 For a retry, change the target instruction in a second view and verify that the earlier attempt cannot send the replacement. While editing a review card, change the draft or remove its target elsewhere. A stale editor must request a fresh check and leave the newer version intact.
 
-## Verify mailbox tool schemas
+## Verify tool input schemas
 
-Run `node --experimental-strip-types --test tests/mail-review.test.mjs` with synthetic mail data. Check that all mailbox tools registered for an interactive session serialize as objects without top-level `oneOf`, `anyOf` or `allOf`. The host still validates each management action and rejects message references combined with folder selection before applying the usual review policy.
+Run `node --experimental-strip-types --test tests/agent-scope.test.mjs tests/mail-review.test.mjs`. The scope test serializes the input of every built-in tool defined during plugin startup. A provider can reject the entire session before the first prompt if any tool has a root union. Use an object root and keep action-specific validation in the parser. Unions inside object properties are allowed by this check.
+
+The mail review test checks the schemas registered for an interactive session using synthetic data. The host still validates each management action and rejects message references combined with folder selection before applying the usual review policy.
 
 ## Verify mailbox attachments
 
