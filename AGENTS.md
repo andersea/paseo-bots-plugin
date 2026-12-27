@@ -1,5 +1,11 @@
 # Paseo Bots development guidelines
 
+## Prevent recurring bugs
+
+- Before investigating a bug or changing code, read [Common mistakes](docs/common-mistakes.md) and apply the relevant checks to the code you touch.
+- For every bug fix, update that same file before submitting the change. Describe the general mistake, where else it can occur, how to avoid it and how to verify the fix. Link the regression test or give a repeatable manual check.
+- Extend an existing entry when the cause is the same. Keep one entry per failure pattern and link related issues there. Keep incident timelines and private data out of the file.
+
 ## Background chats
 
 - Support foreground and background Bot chats by default. Only restrict background chats when the user explicitly requests it. Apply the same Bot ownership checks and user confirmation requirements in both contexts.
