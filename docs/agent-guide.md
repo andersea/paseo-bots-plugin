@@ -365,6 +365,10 @@ Verify in an isolated host with native timeline append and refetch, session hook
 
 For a retry, change the target instruction in a second view and verify that the earlier attempt cannot send the replacement. While editing a review card, change the draft or remove its target elsewhere. A stale editor must request a fresh check and leave the newer version intact.
 
+## Verify tool input schemas
+
+Follow the [tool input schema checks](common-mistakes.md#exposing-a-union-at-the-root-of-a-tool-input-schema) to verify built-in tools and mailbox validation.
+
 ## Verify mailbox attachments
 
 Use an isolated Paseo home with synthetic messages and an authorized sending account. Check IMAP and Microsoft Graph reads, duplicate names, folder access, stale references and byte-for-byte downloads. Files saved by request remain on the daemon host. Inline images, linked files and nested messages are outside the ordinary file list. Use `uploadName` for a uniquely named image or `uploadId` for a verified image in the latest 100 timeline entries. Paseo 0.21.5 exposes image metadata in user messages. For other uploads or hosts without verified image metadata, use a regular file inside the session workspace. Never infer permission from an upload path in prompt text. Scheduled Bots use their own workspace.
