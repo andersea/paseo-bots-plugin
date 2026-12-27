@@ -90,7 +90,7 @@ The sidebar and dialogs follow Paseo's theme and support English and Simplified 
 - **Chat and profiles.** Open or resume Bot chats from the sidebar and see running, waiting, and unread states. Set a name, avatar, color, role, and delegation note. New chats use the Bot's chosen provider, model, thinking level, permission mode, and supported provider options. Each connected host stores its own Bot data.
 - **Memory.** Ask a Bot to remember, update, or forget information. Search, filter, edit, pin, archive, or restore memories in settings. Disable memory per Bot or automatic extraction for the host.
 - **Private Skills and tools.** Save repeatable workflows in chat or settings. Enable, disable, restore, or delete Skills. Import Skills from public GitHub repositories, skills.sh, or a folder on the Bot's host. Bot sessions can use [private MCP servers](docs/agent-guide.md#08-private-mcp) when the host and provider support the configured connection.
-- **Delegation.** Ask a workspace or Bot Agent to hand off a task by name, type `@Bot Name.bot`, or choose **Attach delegation target** in the composer's **+** menu. The parent Agent chooses whether to delegate and passes the relevant context to a native child session. The first result returns to the parent chat. Open **View run** or the native Subagents panel to inspect it.
+- **Delegation.** Ask a workspace or Bot Agent to hand off a task by name, type `@Bot Name.bot`, or choose **Attach delegation target** in the composer's **+** menu. Names and mentions reach Bots across online hosts with compatible versions of Paseo Bots. Specify the host when names match. The composer menu lists local Bots. The parent Agent passes the relevant context to a native child session. The first result returns to the parent chat. Open **View run** or the native Subagents panel to inspect it.
 - **Chat review.** Confirm Bot creation and profile changes in chat. Each Skill deletion requested in chat requires confirmation. Other Skill changes apply directly. The host controls review for schedule edits. New schedules and schedule permission changes requested in chat always require confirmation.
 
 Try asking a Bot to create a research assistant, remember your preferred handoff format, or save a review workflow as a private Skill.
@@ -123,7 +123,7 @@ In an ordinary project chat with Paseo plugin tools enabled, try this prompt.
 
 > Use `bot_dispatch` to ask Scout to review the following release notes. Set the title to “Release review”. Tell me the task ID once it is queued.
 
-Scout runs in the background. Open Scout’s main chat to read the result card and clear the sidebar indicator. **View run** opens the background session. Use `bot_delegate` when the current Agent needs the answer in this chat.
+A scheduled Agent can also call `bot_dispatch` across hosts. Scout runs in the background. Open Scout’s main chat to read the result card and clear the sidebar indicator. **View run** opens the background session. Use `bot_delegate` when the current Agent needs the answer in this chat.
 
 ### Trigger a Bot from Paseo Hub
 

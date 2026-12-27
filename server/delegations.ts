@@ -11,9 +11,17 @@ export { DELEGATION_BOT_KEY, DELEGATION_TASK_KEY };
 const taskIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 type Address = ReturnType<PaseoApi["agents"]["ref"]>["address"];
-type Source = { source: Address; sourceBotId?: string; parentTaskId?: string; ancestorBotIds?: string[] };
-type Launch = Source & {
+export type BotAddress = { hostId: string; botId: string };
+export type DelegationSource = {
+  source: Address;
+  sourceBotId?: string;
+  parentTaskId?: string;
+  ancestorBotIds?: (string | BotAddress)[];
+};
+type Launch = DelegationSource & {
   hubSource?: true;
+  receiverHostId?: string;
+  resultKey?: string;
   botId: string;
   targetName: string;
   cwd: string;
@@ -38,6 +46,9 @@ type Record = Launch & {
   delivery?: Delivery;
   deliveryError?: string;
 };
+type Outgoing = Pick<Record, "source" | "taskId" | "targetName" | "agentId" | "phase" | "startError" |
+  "delivery" | "deliveryError" | "result"> & { hostId: string; resultKey: string };
+type RemoteState = Pick<Outgoing, "phase" | "agentId" | "result" | "startError">;
 type AgentIdentity = {
   id: string;
   cwd: string;
@@ -97,7 +108,19 @@ export function createDelegations(root: string, stopped: () => boolean) {
     if (typeof id !== "string" || !taskIdPattern.test(id)) return;
     return readJson<Record | undefined>(file(id), undefined);
   }
-  const save = (record: Record) => writeJson(file(record.taskId), record);
+  const outgoing = join(root, "outgoing-delegations");
+  const remoteFile = (id: string) => join(outgoing, id + ".json");
+  async function readRemote(id: string) {
+    if (taskIdPattern.test(id)) return readJson<Outgoing | undefined>(remoteFile(id), undefined);
+  }
+  const save = (record: Record | Outgoing) => writeJson("hostId" in record ? remoteFile(record.taskId) : file(record.taskId), record);
+
+  async function owned(id: string, source: Address) {
+    const record = await read(id) ?? await readRemote(id);
+    if (!record || record.source.serverId !== source.serverId || record.source.agentId !== source.agentId ||
+        ("receiverHostId" in record && record.receiverHostId)) throw new Error("BOT_DELEGATION_NOT_FOUND");
+    return record;
+  }
 
   async function matchingDelegation(agent: AgentIdentity) {
     const record = await read(agent.metadata?.[DELEGATION_TASK_KEY]);
@@ -118,8 +141,9 @@ export function createDelegations(root: string, stopped: () => boolean) {
     if (!agent.background) return chatIdentity(agent);
   }
 
-  async function* ancestorBots(source: Source) {
-    yield* source.ancestorBotIds ?? [];
+  async function* ancestorBots(source: DelegationSource) {
+    const addressOf = (id: string | BotAddress) => typeof id === "string" ? { hostId: source.source.serverId, botId: id } : id;
+    yield* (source.ancestorBotIds ?? []).map(addressOf);
     let taskId = source.parentTaskId;
     let address = source.source;
     let botId = source.sourceBotId;
@@ -128,22 +152,28 @@ export function createDelegations(root: string, stopped: () => boolean) {
       if (visited.has(taskId)) throw new Error("BOT_DELEGATION_NOT_FOUND");
       visited.add(taskId);
       const parent = await read(taskId);
-      if (!parent || parent.agentId !== address.agentId || parent.source.serverId !== address.serverId || parent.botId !== botId) {
+      if (!parent || parent.agentId !== address.agentId || (parent.receiverHostId ?? parent.source.serverId) !== address.serverId || parent.botId !== botId) {
         throw new Error("BOT_DELEGATION_NOT_FOUND");
       }
-      if (parent.sourceBotId) yield parent.sourceBotId;
-      yield* parent.ancestorBotIds ?? [];
+      if (parent.sourceBotId) yield { hostId: parent.source.serverId, botId: parent.sourceBotId };
+      yield* (parent.ancestorBotIds ?? []).map(addressOf);
       taskId = parent.parentTaskId;
       address = parent.source;
       botId = parent.sourceBotId;
     }
   }
 
-  async function assertAcyclic(source: Source, target: string) {
-    if (source.sourceBotId === target) throw new Error("BOT_DELEGATION_SELF");
-    for await (const botId of ancestorBots(source)) {
-      if (botId === target) throw new Error("BOT_DELEGATION_CYCLE");
+  async function assertAcyclic(source: DelegationSource, target: string, hostId = source.source.serverId) {
+    const ancestors: BotAddress[] = [];
+    if (source.sourceBotId) {
+      if (source.source.serverId === hostId && source.sourceBotId === target) throw new Error("BOT_DELEGATION_SELF");
+      ancestors.push({ hostId: source.source.serverId, botId: source.sourceBotId });
     }
+    for await (const bot of ancestorBots(source)) {
+      if (bot.hostId === hostId && bot.botId === target) throw new Error("BOT_DELEGATION_CYCLE");
+      ancestors.push(bot);
+    }
+    return ancestors;
   }
 
   async function launch(paseo: PaseoApi, record: Record) {
@@ -162,7 +192,8 @@ export function createDelegations(root: string, stopped: () => boolean) {
     await save(record);
   }
 
-  async function deliver(paseo: PaseoApi, record: Record) {
+  async function deliver(paseo: PaseoApi, record: Record | Outgoing) {
+    if ("receiverHostId" in record && record.receiverHostId) return;
     if (!record.result || stopped() || record.delivery === "accepted" || record.delivery === "unreachable") return;
     const source = paseo.agents.ref(record.source.agentId);
     if (record.delivery === "unknown" || record.delivery === "sending") {
@@ -188,7 +219,8 @@ export function createDelegations(root: string, stopped: () => boolean) {
     record.delivery = "sending";
     await save(record);
     try {
-      await source.send(record.result, { sourceAgentId: record.agentId, messageId: record.taskId, activeTurnBehavior: "queue" });
+      await source.send(record.result, { sourceAgentId: record.agentId,
+        ...("hostId" in record && { sourceAgentServerId: record.hostId }), messageId: record.taskId, activeTurnBehavior: "queue" });
       record.delivery = "accepted";
       delete record.deliveryError;
     } catch (error) {
@@ -225,8 +257,8 @@ export function createDelegations(root: string, stopped: () => boolean) {
     const handle = paseo.agents.ref(record.agentId);
     let snapshot = (await handle.refresh())?.agent;
     if (!snapshot && record.phase === "creating" && (record.creationAttempts ?? 0) < 2) {
-      const source = (await paseo.agents.ref(record.source.agentId).refresh())?.agent;
-      if (source && !source.archivedAt) {
+      const source = !record.receiverHostId && (await paseo.agents.ref(record.source.agentId).refresh())?.agent;
+      if (record.receiverHostId || (source && !source.archivedAt)) {
         try {
           await launch(paseo, record);
           return;
@@ -262,8 +294,8 @@ export function createDelegations(root: string, stopped: () => boolean) {
     await complete(paseo, record, { kind: "failed", error: { message: failure } }, result);
   }
 
-  function files() {
-    return readdir(directory).catch((error: NodeJS.ErrnoException) => {
+  function files(path = directory) {
+    return readdir(path).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return [];
     });
@@ -277,17 +309,18 @@ export function createDelegations(root: string, stopped: () => boolean) {
       const id = name.slice(0, -5);
       await serialized(async () => {
         const record = await read(id);
-        if (!record || record.delivery === "accepted" || record.delivery === "unreachable") return;
+        if (!record || (record.receiverHostId && record.result) || record.delivery === "accepted" || record.delivery === "unreachable") return;
         await recoverRecord(paseo, record);
       }).catch((error) => console.warn("Could not recover Bot delegation", id, error));
     }
   }
 
-  function startResult(record: Record) {
-    if (record.phase === "failed" && record.startError && !record.creationConfirmed) {
+  function startResult(record: Record | Outgoing) {
+    if (record.phase === "failed" && record.startError && !("creationConfirmed" in record && record.creationConfirmed)) {
       throw new Error("BOT_DELEGATION_START_FAILED");
     }
     return { taskId: record.taskId, agentId: record.agentId, targetName: record.targetName,
+      ...("hostId" in record && { hostId: record.hostId }),
       status: record.phase === "creating" ? "confirming" as const : "started" as const };
   }
 
@@ -321,12 +354,53 @@ export function createDelegations(root: string, stopped: () => boolean) {
       }
       return startResult(record);
     }),
-    resumeStart: (paseo: PaseoApi, source: Address, id: string) => serialized(async () => {
+    remoteState: (paseo: PaseoApi, id: string, source: Address, key: string) => serialized(async (): Promise<RemoteState> => {
       const record = await read(id);
-      if (!record || record.source.serverId !== source.serverId || record.source.agentId !== source.agentId) {
+      if (!record?.receiverHostId || !record.resultKey || record.resultKey !== key ||
+          record.source.serverId !== source.serverId || record.source.agentId !== source.agentId) {
         throw new Error("BOT_DELEGATION_NOT_FOUND");
       }
       if (record.phase === "creating") await confirmStart(paseo, record);
+      const { phase, agentId, result, startError } = record;
+      return { phase, agentId, result, startError };
+    }),
+    async trackRemote(source: Address, hostId: string, receipt: ReturnType<typeof startResult>, resultKey: string) {
+      const { taskId, targetName, agentId, status } = receipt;
+      await save({ source, hostId, taskId, targetName, agentId, resultKey, phase: status === "started" ? "running" : "creating" });
+    },
+    async pendingRemote() {
+      const ids = [];
+      for (const name of await files(outgoing)) {
+        if (!name.endsWith(".json")) continue;
+        const record = await readRemote(name.slice(0, -5));
+        if (record && record.delivery !== "accepted" && record.delivery !== "unreachable") ids.push(record.taskId);
+      }
+      return ids;
+    },
+    async syncRemote(paseo: PaseoApi, id: string, fetch: (hostId: string, source: Address, key: string) => Promise<RemoteState>) {
+      const current = await readRemote(id);
+      if (!current || current.delivery === "accepted" || current.delivery === "unreachable") return true;
+      const state = current.result ? undefined : await fetch(current.hostId, current.source, current.resultKey);
+      return serialized(async () => {
+        const record = await readRemote(id);
+        if (!record || stopped()) return true;
+        if (!record.result && state) {
+          if (state.agentId !== record.agentId) throw new Error("BOT_DELEGATION_TARGET_CHANGED");
+          if (state.phase !== record.phase || state.result) {
+            record.phase = state.phase;
+            record.result = state.result;
+            record.startError = state.startError;
+            if (state.result) record.delivery = "pending";
+            await save(record);
+          }
+        }
+        await deliver(paseo, record);
+        return record.delivery === "accepted" || record.delivery === "unreachable";
+      });
+    },
+    resumeStart: (paseo: PaseoApi, source: Address, id: string) => serialized(async () => {
+      const record = await owned(id, source);
+      if (record.phase === "creating" && !("hostId" in record)) await confirmStart(paseo, record);
       const result = startResult(record);
       if (record.phase !== "creating" && record.phase !== "running") {
         throw new Error("BOT_DELEGATION_ALREADY_FINISHED");
@@ -334,11 +408,8 @@ export function createDelegations(root: string, stopped: () => boolean) {
       return result;
     }),
     async status(id: string, source: Address) {
-      const record = await read(id);
-      if (!record || record.source.serverId !== source.serverId || record.source.agentId !== source.agentId) {
-        throw new Error("BOT_DELEGATION_NOT_FOUND");
-      }
-      return { phase: record.phase, agentId: record.agentId, delivery: record.delivery,
+      const record = await owned(id, source);
+      return { phase: record.phase, agentId: record.agentId, ...("hostId" in record && { hostId: record.hostId }), delivery: record.delivery,
         deliveryError: record.deliveryError, startError: record.startError,
         ...(record.phase === "failed" && record.result !== undefined ? { result: record.result } : {}) };
     },
