@@ -194,3 +194,65 @@ test("initial creation still returns the task ID when confirmation finds the chi
   assert.equal((await tasks.status(initial.taskId, source)).phase, "canceled");
   await assert.rejects(tasks.resumeStart(paseo, source, initial.taskId), /BOT_DELEGATION_ALREADY_FINISHED/);
 });
+
+test("a remote result survives restart and reaches only the originating chat with its host address", async t => {
+  const root = await mkdtemp(join(tmpdir(), "delegation-hosts-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = { serverId: "work", agentId: "caller" };
+  const home = createDelegations(join(root, "home"), () => false);
+  const work = () => createDelegations(join(root, "work"), () => false);
+  const messages = [];
+  let child;
+  const receiver = {
+    workspaces: { ref: workspaceId => ({ agents: { create: async input => {
+      child = { id: input.agentId, workspaceId, cwd: "/bot", metadata: input.metadata,
+        labels: { "paseo.parent-agent-id": input.parent.agentId, "paseo.parent-server-id": input.parent.serverId },
+        timeline: { refetch: async () => ({ entries: [
+          { item: { type: "user_message", clientMessageId: input.clientMessageId } },
+          { turnId: "first", item: { type: "assistant_message", text: "Ready" } },
+        ] }) } };
+      return child;
+    } } }) },
+    agents: { ref: id => { assert.equal(id, child.id); return child; } },
+  };
+  const sender = { agents: { ref: id => ({
+    refresh: async () => ({ agent: { id } }),
+    send: async (text, options) => messages.push({ id, text, options }),
+  }) } };
+  const receipt = await home.start(receiver, { source, receiverHostId: "home", resultKey: "private", botId: "primary",
+    targetName: "Artist", prompt: "Draw", cwd: "/bot", workspaceId: "studio", config: { provider: "future-provider" },
+    ancestorBotIds: [{hostId: "work", botId: "primary"}] });
+  const { taskId } = receipt;
+  await work().trackRemote(source, "home", receipt, "private");
+  await assert.rejects(work().status(taskId, { ...source, agentId: "other" }), /NOT_FOUND/);
+  await assert.rejects(home.remoteState(receiver, taskId, { ...source, serverId: "other" }, "private"), /NOT_FOUND/);
+  await assert.rejects(home.remoteState(receiver, taskId, source, "other-key"), /NOT_FOUND/);
+  await assert.rejects(home.assertAcyclic({ source: { serverId: "home", agentId: child.id }, sourceBotId: "primary",
+    parentTaskId: taskId }, "primary", "work"), /CYCLE/);
+  await home.finish(receiver, child, "first", { kind: "completed" });
+  const read = (hostId, origin, key) => home.remoteState(receiver, taskId, origin, key);
+  assert.deepEqual(await work().pendingRemote(), [taskId]);
+  await work().syncRemote(sender, taskId, read);
+  await work().syncRemote(sender, taskId, read);
+  assert.deepEqual(messages, [{ id: "caller", text: "Ready", options: { sourceAgentId: child.id,
+    sourceAgentServerId: "home", messageId: taskId, activeTurnBehavior: "queue" } }]);
+  assert.equal((await work().status(taskId, source)).delivery, "accepted");
+  assert.deepEqual(await work().pendingRemote(), []);
+  await assert.rejects(work().resumeStart(sender, source, taskId), /ALREADY_FINISHED/);
+});
+
+test("delegation resolves only unique live names and keeps same-id Bots on different hosts distinct", async () => {
+  const { delegationTargets, selectTarget } = await import("../server/delegation-targets.ts");
+  const hosts = ["home", "offline", "disabled", "missing"].map(serverId => ({ serverId, label: serverId,
+    enabled: serverId !== "disabled", status: serverId === "offline" ? "offline" : "online" }));
+  const result = await delegationTargets({ self: { serverId: "work", label: "Work" }, hosts },
+    [{ id: "primary", name: "Ally" }], async id => {
+      if (id === "missing") throw new Error("unavailable");
+      return [{ id: "primary", name: "Ally" }, { id: "artist", name: "小画家" }, { id: "old", name: "Old", archivedAt: "today" }];
+    });
+  assert.deepEqual(result.map(b => [b.hostId, b.name]), [["work", "Ally"], ["home", "Ally"], ["home", "小画家"]]);
+  assert.equal(selectTarget(result, "@小画家.bot").hostId, "home");
+  assert.throws(() => selectTarget(result, "Ally"), /AMBIGUOUS_TARGET/);
+  assert.equal(selectTarget(result, "Ally", "home").hostId, "home");
+  assert.throws(() => selectTarget(result, "Ally", "offline"), /TARGET_NOT_FOUND/);
+});

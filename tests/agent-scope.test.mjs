@@ -717,7 +717,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.ok((await list.execute({}, { ...context, agent })).structuredContent.bots.some(({ id }) => id === target.id));
     const candidates = (await directory.execute({}, context)).structuredContent.bots;
     assert.deepEqual(candidates.find(({ name }) => name === "审阅助手"), {
-      name: "审阅助手", target: "@审阅助手.bot", delegationNote: "Check references.",
+      name: "审阅助手", target: "@审阅助手.bot", delegationNote: "Check references.", hostId: "self", hostLabel: "Self",
     });
     assert.ok(candidates.some(({ name }) => name === "Ally"));
     for (const input of [{ target: "@审阅助手", task: "review" }, { target: "＠审阅助手.bot", task: "review" },
@@ -879,7 +879,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       "BOT_DELEGATION_SOURCE_UNAVAILABLE");
     const publicList = await use(backgroundTools, background, "bot_list", { scope: "delegation" });
     assert.deepEqual(publicList.structuredContent.bots.find(({ name }) => name === next.name), {
-      name: next.name, target: "@" + next.name + ".bot", delegationNote: "",
+      name: next.name, target: "@" + next.name + ".bot", delegationNote: "", hostId: "self", hostLabel: "Self",
     });
     const delegate = (req, agent, target) => use(req, agent, "bot_delegate", { target, task: "Test" });
     assert.equal((await delegate(crossTools, cross, "Ally")).text, "BOT_DELEGATION_CYCLE");
@@ -1398,6 +1398,31 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       await launch(project, [{ ...grant, server: "other" }], { other: hub })]) {
       assert.ok(!other.tools.some(({ name }) => name === "bot_dispatch"));
     }
+  });
+
+  await t.test("remote dispatch validates the host and target before queuing on the receiving host", async () => {
+    const route = handlers.get("bot-delegation");
+    const bot = (await rpc({ op: "get", id: "primary" }, { paseo })).bot;
+    const input = { op: "dispatch", hostId: "self", botId: bot.id, name: bot.name, task: "Review", title: "Release" };
+    assert.equal((await route({ ...input, hostId: "other" }, { paseo })).error, "BOT_DELEGATION_TARGET_CHANGED");
+    assert.equal((await route({ ...input, name: "Old" }, { paseo })).error, "BOT_DELEGATION_TARGET_CHANGED");
+    const result = await route(input, { paseo });
+    assert.equal(result.status, "queued");
+    const tasks = createEventTasks(join(root, ".."));
+    assert.ok((await tasks.pending()).some(run => run.id === result.taskId && run.botId === bot.id));
+    await tasks.discardDispatches(bot.id);
+  });
+
+  await t.test("a scheduled dispatcher must prove it owns the running schedule", async () => {
+    const req = request("fake-run", {}, { cwd: home, background: true,
+      labels: { "paseo.schedule-run": "run", "paseo.schedule-id": "weekly" } });
+    await open({ request: req }, { paseo });
+    const tool = req.tools.find(({ name }) => name === "bot_dispatch");
+    assert.ok(tool);
+    const agent = { ...req, id: req.agentId };
+    const scoped = { ...paseo, agents: { ref: () => ({ refresh: async () => ({ agent }) }) } };
+    assert.equal((await tool.execute({ target: "Ally", task: "Check" }, { agent, paseo: scoped })).text,
+      "BOT_DELEGATION_SOURCE_UNAVAILABLE");
   });
 
   await t.test("an ordinary Agent dispatches to the Bot main chat even if the sender is archived", async () => {

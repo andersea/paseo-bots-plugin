@@ -8,7 +8,7 @@ export const DELEGATION_SELECTION_KEY = "personal-assistants.delegation-selectio
 export const delegationSelection = z.object({ id: z.string(), name: z.string() });
 
 export const DELEGATION_STARTED_KIND = "bot-delegation-started";
-export const delegationStarted = z.object({ name: z.string(), agentId: z.string() });
+export const delegationStarted = z.object({ name: z.string(), agentId: z.string(), hostId: z.string().optional() });
 
 export const BOT_DELEGATION_ATTACHMENT = "bot-delegation";
 export const botDelegationSearch = defineRpc({

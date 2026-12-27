@@ -136,7 +136,7 @@ export default function contribute(client: PluginClientContext) {
   const removeDelegationStarted = client.addTimelineRenderer({
     kind: DELEGATION_STARTED_KIND, version: 1, schema: delegationStarted,
     Component: (props) => <DelegationStarted {...props} openRun={(agentId) => {
-      client.openScreen({ screenId: "open-chat", params: { agentId, serverId: props.host.id } });
+      client.openScreen({ screenId: "open-chat", params: { agentId, serverId: props.item.data.hostId ?? props.host.id } });
     }} />,
   });
   const removeDelegationTimeline = client.addTimelineTransformer?.(delegationTimeline);
