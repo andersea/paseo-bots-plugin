@@ -367,9 +367,7 @@ For a retry, change the target instruction in a second view and verify that the 
 
 ## Verify tool input schemas
 
-Run `node --experimental-strip-types --test tests/agent-scope.test.mjs tests/mail-review.test.mjs`. The scope test serializes the input of every built-in tool defined during plugin startup. A provider can reject the entire session before the first prompt if any tool has a root union. Use an object root and keep action-specific validation in the parser. Unions inside object properties are allowed by this check.
-
-The mail review test checks the schemas registered for an interactive session using synthetic data. The host still validates each management action and rejects message references combined with folder selection before applying the usual review policy.
+Follow the [tool input schema checks](common-mistakes.md#exposing-a-union-at-the-root-of-a-tool-input-schema) to verify built-in tools and mailbox validation.
 
 ## Verify mailbox attachments
 
