@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export type TranscriptRow = {
-  seq: number; segment: number; line: number; elapsedMs: number; text: string; source?: "mic" | "system"; native?: string;
+  seq: number; segment: number; line: number; elapsedMs: number; text: string; original?: string; source?: "mic" | "system"; native?: string;
 };
 
 async function privateFile() {
@@ -41,6 +41,8 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
   let chars = 0;
   const recent: TranscriptRow[] = [];
   let index: FileHandle | undefined;
+  let edits: FileHandle | undefined;
+  const slot = 4096;
   let position = 0;
   let committed = 0;
   let pending: TranscriptRow[] = [];
@@ -60,6 +62,9 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
   async function release() {
     const handle = file;
     file = undefined;
+    const revisions = edits;
+    edits = undefined;
+    await revisions?.close().catch(() => { failed = true; });
     const offsets = index;
     index = undefined;
     await offsets?.close().catch(() => { failed = true; });
@@ -122,7 +127,7 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
     return failed ? recent[0]?.seq ?? 1 : 1;
   }
 
-  async function page(after: number, limit: number, before?: number, fromFile = false): Promise<TranscriptRow[]> {
+  async function originalPage(after: number, limit: number, before?: number, fromFile = false): Promise<TranscriptRow[]> {
     if (closed || !count) return [];
     const first = recent[0].seq;
     const end = before === undefined ? Math.min(count, after + limit) : Math.min(count, before - 1);
@@ -170,6 +175,36 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
     return rows;
   }
 
+  async function correct(seq: number, text: string) {
+    if (closed || failed || seq < 1 || seq > committed || !text || Buffer.byteLength(text) >= slot) return false;
+    edits ??= await privateFile();
+    if (closed) { await release(); return false; }
+    const data = Buffer.alloc(slot);
+    data.write(text);
+    await writeAt(edits, data, (seq - 1) * slot);
+    return true;
+  }
+
+  async function page(after: number, limit: number, before?: number, fromFile = false): Promise<TranscriptRow[]> {
+    const rows = await originalPage(after, limit, before, fromFile);
+    if (closed) return [];
+    if (!edits || !rows.length) return rows;
+    const data = Buffer.alloc(rows.length * slot);
+    await edits.read(data, 0, data.length, (rows[0].seq - 1) * slot);
+    let bytes = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const j = before === undefined ? i : rows.length - i - 1;
+      const start = j * slot;
+      if (data[start]) {
+        const text = data.toString("utf8", start, data.indexOf(0, start));
+        if (text !== rows[j].text) rows[j] = { ...rows[j], original: rows[j].text, text };
+      }
+      bytes += Buffer.byteLength(JSON.stringify(rows[j])) + 1;
+      if (i && bytes > pageBytes) return before === undefined ? rows.slice(0, i) : rows.slice(-i);
+    }
+    return rows;
+  }
+
   async function close() {
     closed = true;
     recent.length = 0;
@@ -177,6 +212,6 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
     await release();
   }
 
-  return { time, append, page, close, get committed() { return committed; }, get count() { return count; }, get last() { return recent.at(-1); },
+  return { time, append, page, correct, close, get committed() { return committed; }, get count() { return count; }, get last() { return recent.at(-1); },
     get availableFrom() { return availableFrom(); }, get failed() { return failed; } };
 }

@@ -198,11 +198,13 @@ test("frozen Doubao evidence survives publication for the owner until expiry", a
   const summary = preview(1);
   assert.deepEqual(summary.data.times, [500]);
   summary.commit();
+  assert.deepEqual(meetings.status(owner, id).citations, [{ seq: 1, elapsedMs: 500, label: "决定" }]);
   assert.deepEqual(preview(1), { published: true });
   assert.equal((await meetings.read(owner, id, 0, 1)).lines[0].text, "不发版");
   assert.equal(await meetings.read({ ...owner, botId: "other" }, id, 0, 1), undefined);
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(await meetings.read(owner, id, 0, 1), undefined);
+  assert.equal(meetings.status(owner, id).citations, undefined);
 });
 
 test("a stalled source releases its pending sentence without blocking the other track", async () => {
@@ -225,4 +227,56 @@ test("a recovering stream gets time to deliver its first frame", async () => {
   assert.equal(recoveryDue(4100, 0, 2100), false);
   assert.equal(recoveryDue(6100, 4000, 2100), true);
   assert.equal(recoveryDue(15100, 0, 2100), true);
+});
+
+test("only the owner can correct a final line, and the verified page retains both readings", async (t) => {
+  const meetings = createMeetings({
+    local: true,
+    simulated: false,
+    async start() {
+      return {
+        async read() {
+          return [
+            {
+              line: 1,
+              text: "陈宇",
+              source: "mic",
+              offsetMs: 10,
+              native: JSON.stringify({ source: "mic", text: "陈宇" }),
+            },
+          ];
+        },
+        async readFinal() {
+          return [];
+        },
+        async stop() {
+          return true;
+        },
+      };
+    },
+  });
+  t.after(() => meetings.dispose());
+  const { id } = meetings.propose(owner, undefined, "local");
+  const active = await meetings.act(owner, id, { ...start, glossary: "陈雨" }, "local");
+  await meetings.poll();
+  const correct = { action: "correct", version: active.version, seq: 1, text: "陈雨" };
+  assert.equal(await meetings.act({ ...owner, botId: "other" }, id, correct, "local"), undefined);
+  await meetings.act(owner, id, correct, "stale");
+  assert.equal((await meetings.read(owner, id, 0, 10)).lines[0].text, "陈宇");
+  const edited = await meetings.act(owner, id, correct, "local");
+  const view = (await meetings.read(owner, id, 0, 10)).lines[0];
+  assert.equal(view.original, "陈宇");
+  assert.equal(view.text, "陈雨");
+  assert.equal(view.elapsedMs, 10);
+  const launch = meetings.launch(owner, id);
+  meetings.bindTurn(owner.agentId, owner.turnId, launch.messageId);
+  const end = await meetings.act(owner, id, { action: "end", version: edited.version }, "local");
+  await meetings.act(owner, id, { ...correct, version: end.version, text: "错误" }, "local");
+  const read = (mid, seq, phase) =>
+    meetings.listen(owner, mid, seq, "local", new AbortController().signal, async () => true, phase);
+  const live = await read();
+  const final = await read(id, live.nextSeq, live.nextPhase);
+  assert.equal(final.lines[0].text, "陈宇");
+  assert.equal(final.lines[0].correction, "陈雨");
+  assert.equal(final.lines[0].seq, 1);
 });

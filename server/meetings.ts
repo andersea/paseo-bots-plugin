@@ -100,6 +100,8 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   async function closeLogs(run: Run) {
     run.controller.abort();
+    run.view.citations = undefined;
+    run.view.glossary = undefined;
     run.parts = [];
     await Promise.all([run.log.close(), run.finalLog !== run.log && run.finalLog?.close()]);
   }
@@ -294,8 +296,8 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         return { ...common, lines, nextSeq: reread ? 0 : nextSeq, hasMore, final: false,
           nextPhase: reread ? "original" : "live" };
       }
-      const lines = rows.flatMap(({ seq, segment, elapsedMs, native }) =>
-        native && !run.rejectedSegments.has(segment) ? [{ seq, segment, elapsedMs, ...JSON.parse(native) }] : []);
+      const lines = rows.flatMap(({ seq, segment, elapsedMs, native, original, text }) =>
+        native && !run.rejectedSegments.has(segment) ? [{ seq, segment, elapsedMs, ...JSON.parse(native), ...(original && { correction: text }) }] : []);
       run.originalRead += lines.length;
       run.originalSeq = nextSeq;
       if (lines.length !== rows.length || log.failed) run.view.originalMissing = true;
@@ -351,6 +353,14 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     }, commit() {
       clearTimeout(run.expiry);
       run.view.published = true;
+      if (driver.local && run.finalLog && !run.expired && !run.revoked) {
+        const references = notes.topics.flatMap(topic => topic.items);
+        const citations = references.map(({ seq, label }, i) => ({ seq, label, elapsedMs: data.times[i] }));
+        if (notes.overview && overviewMs !== undefined) {
+          citations.unshift({ seq: notes.overview.seq, label: notes.overview.headline, elapsedMs: overviewMs });
+        }
+        run.view.citations = [...new Map(citations.map(item => [item.seq, item])).values()].sort((a, b) => a.seq - b.seq);
+      }
       if (run.finalLog) {
         run.parts = [];
         if (run.log !== run.finalLog) void run.log.close();
@@ -451,6 +461,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       return;
     }
     if (goal === "end") {
+      run.view.glossary = undefined;
       if (run.pausedAt !== undefined) run.pauses.push({ from: run.pausedAt - run.started!, to: now - run.started! });
       run.view.recap = { originalMissing: run.view.originalMissing, hasText: run.log.count > 0, availableFrom: run.log.failed ? run.log.availableFrom : undefined, meetingId: run.view.id, output: run.view.language.output,
         elapsedMs: now - (run.started ?? now), pauses: [...run.pauses], gap: run.view.gap, gaps: run.view.gaps };
@@ -615,7 +626,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           const online = control.environment === "online";
           run.autoTitle = !control.title && (!!control.defaultTitle || !run.view.title);
           const label = control.language?.recognition === "zh" ? (online ? "线上会议" : "线下会议") : (online ? "Online meeting" : "In-person meeting");
-          run.view = { ...run.view, title: control.title ?? control.defaultTitle ?? run.view.title ?? stamp + " " + label, environment: control.environment, mode: control.mode,
+          run.view = { ...run.view, ...(driver.local && { glossary: control.glossary }), title: control.title ?? control.defaultTitle ?? run.view.title ?? stamp + " " + label, environment: control.environment, mode: control.mode,
             language: driver.local ? { recognition: "zh", output: control.language?.output ?? run.view.language.output } : control.language ? { ...control.language } : run.view.language };
           if (!connection && verify) { transition(run, "draft", "disconnected"); break; }
           if (active) { transition(run, "draft", "busy"); break; }
@@ -626,6 +637,12 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           }
           run.connection = connection;
           await start(run, "draft", verify);
+          break;
+        case "correct":
+          if (!driver.local || (state !== "active" && state !== "paused") || run.connection !== connection ||
+              (verify && !await verify()) || run.revoked) return;
+          if (!await run.log.correct(control.seq, clean(control.text).trim()).catch(() => false) || run.revoked) return;
+          transition(run, state, run.view.issue);
           break;
         case "language":
           if (state === "draft") {

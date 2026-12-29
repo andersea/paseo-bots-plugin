@@ -9,9 +9,11 @@ export const meetingState = z.enum(["draft", "cancelled", "checking", "active", 
 export const meetingIssue = z.enum(["busy", "disconnected", "unsupported", "model", "permission", "source", "binding", "interrupted", "stop", "stale"]);
 // Cc is U+0000–U+001F and U+007F–U+009F. Spell it out: tool schemas reject \p{}.
 export const meetingTitle = z.string().trim().min(1).max(160).regex(/^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]+$/u);
+const glossary = z.string().trim().max(320).optional();
 const version = z.int().nonnegative();
 export const meetingAction = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("start"), version, title: meetingTitle.optional(), defaultTitle: meetingTitle.optional(), environment: meetingEnvironment, mode: meetingMode, language: minutesLanguage.optional() }),
+  z.object({ action: z.literal("start"), version, glossary, title: meetingTitle.optional(), defaultTitle: meetingTitle.optional(), environment: meetingEnvironment, mode: meetingMode, language: minutesLanguage.optional() }),
+  z.object({ action: z.literal("correct"), version, seq: z.int().positive(), text: z.string().trim().min(1).max(1000).regex(/^[^\u0000-\u001F\u007F]+$/u) }),
   z.object({ action: z.literal("language"), version, language: minutesLanguage }),
   z.object({ action: z.literal("mode"), version, mode: meetingMode }),
   z.object({ action: z.enum(["reconnect", "cancel", "pause", "resume", "end", "retryStop", "recover", "recheck", "reset"]), version }),
@@ -40,7 +42,8 @@ export const meetingRecap = z.object({
   pauses: z.array(z.object({ from: z.number(), to: z.number() })), gap: z.boolean(),
 });
 export const meetingSnapshot = z.object({
-  local: z.boolean().optional(),
+  local: z.boolean().optional(), glossary,
+  citations: z.array(z.object({ seq, elapsedMs: version, label: heading })).optional(),
   audio: z.object({ mic: activity, system: activity.optional(), output: z.string().optional(),
     backlog: z.number(), retrying: z.boolean() }).optional(),
   transcriptAvailable: z.boolean().optional(), title: meetingTitle.optional(), model: z.string().optional(),

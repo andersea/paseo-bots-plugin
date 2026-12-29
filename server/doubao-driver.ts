@@ -29,8 +29,10 @@ async function engine(home: string) {
 
 async function helper(directory: string, data: string) {
   const source = join(directory, "server/meeting-capture.swift");
+  const plist = join(directory, "server/meeting-capture.plist");
   const digest = createHash("sha256")
     .update(await readFile(source))
+    .update(await readFile(plist))
     .digest("hex");
   const path = join(data, "capture-" + digest);
   try {
@@ -38,7 +40,10 @@ async function helper(directory: string, data: string) {
   } catch {
     const temp = path + "." + process.pid;
     try {
-      await execute("/usr/bin/swiftc", ["-target", "arm64-apple-macosx13.0", source, "-o", temp], { timeout: 60000 });
+      await execute("/usr/bin/swiftc", [
+        "-target", "arm64-apple-macosx13.0", source, "-o", temp,
+        "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", plist,
+      ], { timeout: 60000 });
       await rename(temp, path);
     } catch {
       await rm(temp, { force: true });
@@ -216,8 +221,11 @@ async function capture(path: string, args: string[], binary: string, signal?: Ab
       stopping = true;
       clearInterval(watch);
       const end = elapsed();
-      child.kill("SIGKILL");
+      const kill = setTimeout(() => child.kill("SIGKILL"), 1000);
+      if (discard) child.kill("SIGKILL");
+      else child.stdin.end();
       await closed;
+      clearTimeout(kill);
       for (const source of sources) {
         const track = tracks[source];
         track.flush();

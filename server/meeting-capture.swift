@@ -199,18 +199,28 @@ func start() {
     if online { systemAudio() }
     Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in refresh() }
 }
-FileHandle.standardInput.readabilityHandler = { handle in
-    let data = handle.availableData
-    if data.isEmpty { exit(0) }
-    DispatchQueue.main.async {
-        if data.contains(109) { microphone(true) }
-        if online && data.contains(115) { systemAudio() }
-    }
-}
 if checking {
     guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
           !online || CGPreflightScreenCaptureAccess() else { exit(2) }
     exit(physicalInput(device(true)) && (!online || device(false) != 0) ? 0 : 3)
+}
+FileHandle.standardInput.readabilityHandler = { handle in
+    let data = handle.availableData
+    if data.isEmpty {
+        handle.readabilityHandler = nil
+        DispatchQueue.main.async {
+            engine?.stop()
+            retire()
+            stream?.stopCapture(completionHandler: nil)
+            output.sync {}
+            exit(0)
+        }
+        return
+    }
+    DispatchQueue.main.async {
+        if data.contains(109) { microphone(true) }
+        if online && data.contains(115) { systemAudio() }
+    }
 }
 AVCaptureDevice.requestAccess(for: .audio) { granted in
     DispatchQueue.main.async {
