@@ -347,8 +347,8 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
         </View>
         <Muted theme={theme}>{t(environment === "online" ? "minutesOnlineHint" : "minutesOfflineHint")}</Muted>
         {!meeting.local && meeting.model && <Muted theme={theme}>{t("minutesModelName")} · {meeting.model}</Muted>}
-        <MinutesLanguageFields chineseOnly={meeting.local} theme={theme} value={meeting.language} disabled={busy}
-          onChange={(language) => submit({ action: "language", language })} />
+        {!meeting.local && <MinutesLanguageFields theme={theme} value={meeting.language} disabled={busy}
+          onChange={(language) => submit({ action: "language", language })} />}
         {meeting.local && <Field theme={theme} label={t("meetingGlossary")} placeholder={t("meetingExamples")}
           maxLength={320} value={glossary} onChangeText={setGlossary} />}
         <ModalText theme={theme} strong>{t("minutesBotMode", { name: meeting.name })}</ModalText>
@@ -362,7 +362,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
       <View style={footer}>
         <Button theme={theme} quiet label={t("cancel")} disabled={busy} onPress={() => submit({ action: "cancel" })} />
         <Button theme={primaryTheme(theme)} primary label={t("minutesStart")} busy={busy}
-          onPress={() => { setReselect(false); submit({ action: "start", glossary: glossary.trim() || undefined, title: title.trim() || undefined, defaultTitle, environment, mode, language: meeting.language }); }} />
+          onPress={() => { setReselect(false); submit({ action: "start", glossary: glossary.trim() || undefined, title: title.trim() || undefined, defaultTitle, environment, mode, language: meeting.local ? undefined : meeting.language }); }} />
       </View>
     </FormCard>
   </View>;

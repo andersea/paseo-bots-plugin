@@ -1,4 +1,3 @@
-import { transcriptForOutput } from "./minutes-text.ts";
 import { createTranscript, type TranscriptRow } from "./meeting-transcript.ts";
 import { randomUUID } from "node:crypto";
 import { clearInterval, setInterval, clearTimeout, setTimeout } from "node:timers";
@@ -142,7 +141,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (existing) return visible(existing);
     const id = randomUUID();
     const view: MeetingSnapshot = { id, ...selection, local: driver.local, host: driver.simulated ? driver.local ? "Doubao demo" : "Minutes demo" : hostname(), name: owner.name, version: 0, state: "draft",
-      simulated: driver.simulated, language: { ...language }, recovered: false, stopRetries: 0, gap: false, elapsedMs: 0 };
+      simulated: driver.simulated, language: driver.local ? { recognition: "auto", output: "original" } : { ...language }, recovered: false, stopRetries: 0, gap: false, elapsedMs: 0 };
     const run: Run = { owner, view, controller: new AbortController(), parts: [], expires: Date.now() + 10 * 60_000, connection, segmentNumber: 0, segmentStart: 0,
       cursor: 0, log: createTranscript(), confirmedSeq: 0, offeredSeq: 0, originalRead: 0, rejectedSegments: new Set(), pauses: [], revoked: false };
     runs.set(id, run);
@@ -497,7 +496,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           const base = log.count;
           await log.append(result.lines.map(({ text, offsetMs }, index) => ({
             seq: base + index + 1, segment: part.segment, line: index + 1, elapsedMs: part.start + offsetMs,
-            text: transcriptForOutput(clean(text), run.view.language.output),
+            text: clean(text),
             native: JSON.stringify({ line: index + 1, offset_ms: offsetMs, text }),
           })));
         } else {
@@ -625,9 +624,9 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           const stamp = date.toLocaleDateString("sv-SE") + " " + date.toTimeString().slice(0, 5);
           const online = control.environment === "online";
           run.autoTitle = !control.title && (!!control.defaultTitle || !run.view.title);
-          const label = control.language?.recognition === "zh" ? (online ? "线上会议" : "线下会议") : (online ? "Online meeting" : "In-person meeting");
+          const label = !driver.local && control.language?.recognition === "zh" ? (online ? "线上会议" : "线下会议") : (online ? "Online meeting" : "In-person meeting");
           run.view = { ...run.view, ...(driver.local && { glossary: control.glossary }), title: control.title ?? control.defaultTitle ?? run.view.title ?? stamp + " " + label, environment: control.environment, mode: control.mode,
-            language: driver.local ? { recognition: "zh", output: control.language?.output ?? run.view.language.output } : control.language ? { ...control.language } : run.view.language };
+            language: !driver.local && control.language ? { ...control.language } : run.view.language };
           if (!connection && verify) { transition(run, "draft", "disconnected"); break; }
           if (active) { transition(run, "draft", "busy"); break; }
           if (run.connection && run.connection !== connection) {
@@ -645,8 +644,8 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           transition(run, state, run.view.issue);
           break;
         case "language":
-          if (state === "draft") {
-            run.view.language = driver.local ? { recognition: "zh", output: control.language.output } : { ...control.language };
+          if (!driver.local && state === "draft") {
+            run.view.language = { ...control.language };
             transition(run, "draft", run.view.issue);
           }
           break;

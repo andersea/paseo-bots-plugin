@@ -15,9 +15,6 @@ export const avatarPrompt = [
 ].join("\n");
 
 export const translations = {
-  minutesLanguageSaved: ["Saved", null, "已保存"],
-  minutesDefaults: ["Minutes · Default languages", null, "Minutes · 默认语言"],
-  minutesLanguageHint: ["Defaults for new meetings. Change either language for a single meeting on its start card.", null, "只用于新会议。每次开始前都可以单独调整。"],
   minutesLangOriginal: ["Keep source language", null, "跟随原文"],
   minutesLangTraditional: ["Traditional Chinese", null, "繁體中文"],
   minutesLangSimplified: ["Simplified Chinese", null, "简体中文"],
@@ -64,7 +61,7 @@ export const translations = {
   meetingCorrection: ["Correct transcript", null, "更正原文"],
   meetingOriginal: ["Recognized: {{text}}", null, "识别原句：{{text}}"],
   meetingCorrectionFailed: ["Couldn’t save. Check the meeting and try again.", null, "更正未保存，请检查会议状态后重试。"],
-  meetingLocal: ["Doubao \u00b7 Offline Chinese", null, "豆包 · 离线中文"],
+  meetingLocal: ["Doubao \u00b7 Offline recognition", null, "豆包 · 离线识别"],
   meetingMic: ["Microphone", null, "麦克风"],
   meetingSystem: ["System audio", null, "系统声音"],
   meetingOutput: ["Default output", null, "默认输出"],

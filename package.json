@@ -63,7 +63,6 @@
     "libqp": "3.0.2",
     "mcp-icloud": "2.1.4",
     "nodemailer": "^10.6.4",
-    "opencc-js": "1.4.2",
     "pngjs": "7.0.0",
     "proxy-from-env": "^2.1.0",
     "react-dom": "^19.1.0",

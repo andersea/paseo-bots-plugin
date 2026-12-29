@@ -658,11 +658,10 @@ test("native event pages reject absent identity, a changed status and historic s
   assert.equal(rows.length, 68);
   assert.equal(rows[31].line, 32);
   assert.equal(rows[32].line, 34);
-  assert.ok(rows.every(item => item.text === "会议"));
+  assert.ok(rows.every(item => item.text === "會議"));
   await put("recording.json", { ...status, diagnostic: "live transcription stalled" });
   await assert.rejects(segment.read(), /interrupted/);
-  assert.equal(rows[0].text, "会议");
-  assert.equal(rows[0].original, "會議");
+  assert.equal(rows[0].text, "會議");
   await put("recording.json", { ...status, remote_audio: "missing" });
   assert.deepEqual(await segment.read(), []);
   assert.equal(segment.remoteMissing(), false);
@@ -1206,7 +1205,7 @@ test("a stopped live transcript follows the exact archive inode and verifies the
 test("processed evidence replaces live rows without moving the listener cursor across pauses", async t => {
   let part = 0;
   const { feed, sessions, act, pull, call, publish } = await listenerFixture(t, {
-    processed: async () => ++part === 1 ? { lines: [{ text: "周会", offsetMs: 2000 }, { text: "结束", offsetMs: 3000 }] } : undefined,
+    processed: async () => ++part === 1 ? { lines: [{ text: "週會记录", offsetMs: 2000 }, { text: "结束", offsetMs: 3000 }] } : undefined,
   });
   feed.push({ line: 1, text: "周围", offsetMs: 0 });
   await sessions.poll();
@@ -1219,11 +1218,11 @@ test("processed evidence replaces live rows without moving the listener cursor a
   if (live.nextPhase === "live") live = await pull(live.nextSeq);
   assert.equal(live.nextPhase, "original");
   const raw = await pull(0, { phase: "original" });
-  assert.deepEqual(raw.lines.map(x => [x.seq, x.segment, x.text]), [[1,1,"周会"],[2,1,"结束"],[3,2,"第二段"]]);
+  assert.deepEqual(raw.lines.map(x => [x.seq, x.segment, x.text]), [[1,1,"週會记录"],[2,1,"结束"],[3,2,"第二段"]]);
   assert.equal(raw.lines[0].elapsedMs, 2000);
   const view = await call({ read: { afterSeq: 0, limit: 100 } });
   assert.equal(view.meeting.recap.fallback, true);
-  assert.equal(view.transcript.lines[0].text, "周会");
+  assert.equal(view.transcript.lines[0].text, "週會记录");
   const posted = await publish({ title: "研发周会", topics: [{ heading: "议程", items: [{ label: "结论", text: "结束", seq: 2 }] }] });
   assert.ok(!posted.isError);
   assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript.lines[1].text, "结束");

@@ -176,8 +176,12 @@ test("frozen Doubao evidence survives publication for the owner until expiry", a
     { tailMs: 100 },
   );
   t.after(() => meetings.dispose());
-  const { id } = meetings.propose(owner, undefined, "local");
-  const view = await meetings.act(owner, id, start, "local");
+  const language = { recognition: "zh", output: "simplified" };
+  const draft = meetings.propose(owner, undefined, "local", language);
+  const { id } = draft;
+  assert.deepEqual(draft.language, { recognition: "auto", output: "original" });
+  const view = await meetings.act(owner, id, { ...start, language }, "local");
+  assert.deepEqual(view.language, { recognition: "auto", output: "original" });
   const launch = meetings.launch(owner, id);
   meetings.bindTurn(owner.agentId, owner.turnId, launch.messageId);
   await meetings.act(owner, id, { action: "end", version: view.version }, "local");

@@ -26,7 +26,7 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
   service: Promise<ReturnType<typeof createConnect>>,
   ownerFor: (paseo: PaseoApi, agentId: string) => Promise<MeetingOwner | undefined>, replayEnabled: boolean) {
   async function connectionState() {
-    if (meetings.local) return { kind: "connected", revision: "local", minutesLanguage: { recognition: "zh", output: "simplified" } } as const;
+    if (meetings.local) return { kind: "connected", revision: "local", minutesLanguage: undefined } as const;
     return (await service).state("minutes");
   }
   const publishQueue = createSerialQueue();

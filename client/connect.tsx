@@ -7,8 +7,6 @@ import type { z } from "zod";
 import { connectApps, connectSettingsApps, currentConnectApp, connectRpc, type connectCard, type ConnectApp, type ConnectLocale, type ConnectState } from "../shared/connect";
 import { composioIcons } from "../shared/composio-icons";
 import { connectIcons } from "../shared/connect-icons";
-import { defaultMinutesLanguage, type MinutesLanguage } from "../shared/minutes-language";
-import { MinutesLanguageFields } from "./minutes-language";
 import { useAssistantData } from "./data";
 import { MailManagement, useMail } from "./mail-settings";
 import { messages } from "./strings";
@@ -446,7 +444,7 @@ export function ConnectSettings({ theme, hostId, mailInitially }: { theme: Theme
       onCatalogBack={() => setMailView(null)} onInitialConnectClose={() => setMailView(null)} startConnecting />}
     {activeApp && state && panel && <Modal open
       title={disconnecting === state && activeApp === "composio" ? t("connectDisconnectTitle", { app: "Composio" }) :
-        connected ? activeApp === "minutes" ? t("minutesDefaults") : t("connectAppDetails", { app: appName(activeApp, t) }) : panel.title}
+        connected ? t("connectAppDetails", { app: appName(activeApp, t) }) : panel.title}
       icon={<ConnectIcon icon={connectApps[activeApp].icon} size={28} />}
       onOpenChange={(open) => { if (!open) dismissApp(); }}>
       <Modal.Content contentContainerStyle={{ paddingHorizontal: inset, paddingVertical: 16, gap: 8 }}>
@@ -488,37 +486,15 @@ export function ConnectSettings({ theme, hostId, mailInitially }: { theme: Theme
           {panel.secondary && <ModalText theme={theme} muted size="caption" wrap>{panel.secondary}</ModalText>}
           {connected && activeApp === "apple-apps" && <ModalText theme={theme} muted wrap>{t("connectApplePermissionHint")}</ModalText>}
           {ui.failed && <Status theme={theme} text={t("connectUnavailable")} />}
-          {connected && activeApp === "minutes" ? <MinutesLanguageForm key={state.revision} theme={theme} ui={ui}
-            saved={state.minutesLanguage ?? defaultMinutesLanguage} disconnect={disconnect} /> :
           <ActionBar leading={disconnect}>
             {panel.controls}
             {activeApp === "composio" && manageUrl && <Button theme={theme} outline
               icon="ExternalLink" label={t("connectComposioManage")} onPress={() => ui.link(manageUrl)} />}
             {!connected && !(activeApp === "composio" && (preparing || state.kind === "waiting")) && <Button theme={theme} outline compact label={t("reviewClose")} onPress={closeApp} />}
-          </ActionBar>}
+          </ActionBar>
         </>}
       </Modal.Content>
     </Modal>}
-  </View>;
-}
-
-function MinutesLanguageForm({ theme, ui, saved, disconnect }: { disconnect: ReactNode; theme: Theme; ui: ConnectUI; saved: MinutesLanguage }) {
-  const { t } = ui;
-  const { narrow, onLayout } = useFieldLayout();
-  const [language, setLanguage] = useState(saved);
-  const [didSave, setDidSave] = useState(false);
-  const dirty = language.recognition !== saved.recognition || language.output !== saved.output;
-  return <View testID="minutes-language-settings" onLayout={onLayout} style={{ gap: 8 }}>
-    <FieldGroup theme={theme} narrow={narrow}>
-      <MinutesLanguageFields theme={theme} value={language} onChange={(value) => { setDidSave(false); setLanguage(value); }} disabled={ui.busy} />
-      <ModalText theme={theme} muted wrap>{t("minutesLanguageHint")}</ModalText>
-    </FieldGroup>
-    {didSave && <View accessibilityLiveRegion="polite">
-      <ModalText theme={theme} color={theme.colors.statusSuccess}>{t("minutesLanguageSaved")}</ModalText>
-    </View>}
-    <ActionBar leading={disconnect}><Button theme={theme} primary label={t("save")} disabled={!dirty}
-      busy={ui.busy && ui.action?.action === "minutes-language"}
-      onPress={() => ui.act({ action: "minutes-language", app: "minutes", language }, { onSuccess: () => setDidSave(true) })} /></ActionBar>
   </View>;
 }
 
