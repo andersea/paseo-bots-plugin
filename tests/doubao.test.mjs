@@ -218,3 +218,11 @@ test("a stalled source releases its pending sentence without blocking the other 
   );
   assert.deepEqual(speech.gaps(), []);
 });
+
+test("a recovering stream gets time to deliver its first frame", async () => {
+  const { recoveryDue } = await import("../server/doubao-driver.ts");
+  assert.equal(recoveryDue(2100, 0, undefined), true);
+  assert.equal(recoveryDue(4100, 0, 2100), false);
+  assert.equal(recoveryDue(6100, 4000, 2100), true);
+  assert.equal(recoveryDue(15100, 0, 2100), true);
+});

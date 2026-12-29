@@ -11,3 +11,9 @@ Run `node --experimental-strip-types --test tests/agent-scope.test.mjs tests/mai
 ## Blocking one audio source on another
 
 A silent frame still advances the capture clock. Missing callbacks do not. Waiting for another frame to finish a stalled source can hold up every later utterance on a shared recognizer. Flush partial PCM, release the pending sentence on the watchdog signal and measure the missing interval from capture timestamps when the source returns. Keep the other track running. Run `node --experimental-strip-types --test tests/doubao.test.mjs` to check overlap, stalled input, partial frames, queue limits and recovery.
+
+Let each recovery attempt wait for its first frame or a deadline before rebuilding the same source. Replacing a pending stream at every poll can keep slow devices offline indefinitely.
+
+## Losing the verified prefix after a failed append
+
+A partial write to a transcript or its index must not invalidate the earlier committed rows. Use explicit positions, advance the committed cursor only after both writes succeed and keep a bounded retry batch. Never cite uncommitted display text. Run `node --experimental-strip-types --test tests/meeting-transcript.test.mjs` to exercise disk pressure and recovery.

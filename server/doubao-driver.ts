@@ -94,6 +94,10 @@ export function audioTrack(source: Source, speech: ReturnType<typeof createSpeec
   };
 }
 
+export function recoveryDue(now: number, last: number, requested?: number) {
+  return now - last > 1500 && (requested === undefined || last > requested || now - requested >= 12000);
+}
+
 async function capture(path: string, args: string[], binary: string, signal?: AbortSignal): Promise<MeetingSegment> {
   signal?.throwIfAborted();
   const worker = offlineWorker(binary);
@@ -167,12 +171,16 @@ async function capture(path: string, args: string[], binary: string, signal?: Ab
   } finally {
     clearTimeout(timeout);
   }
+  const requested: Partial<Record<Source, number>> = {};
   const watch = setInterval(() => {
     for (const source of sources) {
-      if (exited || !stalled(source)) continue;
+      if (exited || !recoveryDue(elapsed(), tracks[source].last ?? 0, requested[source])) continue;
       tracks[source].flush();
       speech.interrupt(source);
-      if (!child.stdin.writableNeedDrain) child.stdin.write(source[0]);
+      if (!child.stdin.writableNeedDrain) {
+        requested[source] = elapsed();
+        child.stdin.write(source[0]);
+      }
     }
   }, 2000);
   return {

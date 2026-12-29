@@ -24,6 +24,15 @@ async function privateFile() {
 const pageBytes = 48 * 1024;
 const writeBytes = 128 * 1024;
 
+async function writeAt(file: FileHandle, data: Buffer, position: number) {
+  let offset = 0;
+  while (offset < data.length) {
+    const result = await file.write(data, offset, data.length - offset, position + offset);
+    if (!result.bytesWritten) throw Error("Incomplete write");
+    offset += result.bytesWritten;
+  }
+}
+
 export function createTranscript(openFile: () => Promise<FileHandle> = privateFile) {
   let file: FileHandle | undefined;
   let closed = false;
@@ -33,10 +42,13 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
   const recent: TranscriptRow[] = [];
   let index: FileHandle | undefined;
   let position = 0;
+  let committed = 0;
+  let pending: TranscriptRow[] = [];
+
   const stride = 24;
 
   function time(seq: number, rejected: Set<number>) {
-    if (!index || closed || failed || !Number.isSafeInteger(seq) || seq < 1 || seq > count) return;
+    if (!index || closed || !Number.isSafeInteger(seq) || seq < 1 || seq > committed) return;
     const entry = Buffer.alloc(stride);
     try {
       if (readSync(index.fd, entry, 0, stride, (seq - 1) * stride) !== stride) return;
@@ -56,35 +68,42 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
 
   // The meeting's capture queue awaits each append before polling the next page.
   async function append(rows: TranscriptRow[]) {
-    if (closed || !rows.length) return;
-    if (!failed) {
+    if (closed || (!rows.length && !pending.length)) return;
+    if (committed + pending.length === count) {
+      const batch = pending.concat(rows);
+      let offset = position;
       try {
         file ??= await openFile();
         index ??= await privateFile();
         if (closed) return await release();
         let chunk = "";
         let size = 0;
-        const entries = Buffer.alloc(stride * rows.length);
-        for (const [i, row] of rows.entries()) {
+        const entries = Buffer.alloc(stride * batch.length);
+        for (const [i, row] of batch.entries()) {
           const line = JSON.stringify(row) + "\n";
           const length = Buffer.byteLength(line);
           if (size && size + length > writeBytes) {
-            await file.writeFile(chunk);
+            await writeAt(file, Buffer.from(chunk), offset - size);
             chunk = "";
             size = 0;
           }
           chunk += line;
           size += length;
-          position += length;
-          entries.writeDoubleLE(position, i * stride);
+          offset += length;
+          entries.writeDoubleLE(offset, i * stride);
           entries.writeDoubleLE(row.elapsedMs, i * stride + 8);
           entries.writeDoubleLE(row.native ? row.segment : 0, i * stride + 16);
         }
-        await file.writeFile(chunk);
-        await index.writeFile(entries);
+        await writeAt(file, Buffer.from(chunk), offset - size);
+        await writeAt(index, entries, committed * stride);
+        position = offset;
+        committed += batch.length;
+        pending = [];
+        failed = false;
       } catch {
         failed = true;
-        await release();
+        pending = !closed && batch.length <= 500 && batch.reduce((n, row) => n + row.text.length + (row.native?.length ?? 0), 0) <= 32000
+          ? batch : [];
       }
     }
     if (closed) return;
@@ -96,7 +115,7 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
         chars -= removed.text.length;
       }
     }
-    count = rows.at(-1)!.seq;
+    count = rows.at(-1)?.seq ?? count;
   }
 
   function availableFrom() {
@@ -109,14 +128,14 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
     const end = before === undefined ? Math.min(count, after + limit) : Math.min(count, before - 1);
     let start = before === undefined ? after : Math.max(0, end - limit);
     if (end <= start) return [];
-    if (file && index && !failed) {
+    if (file && index && (!failed || (fromFile && after < committed))) {
       try {
+        let stop = Math.min(end, committed);
         const base = Math.max(0, start - 1);
-        const entries = Buffer.alloc((end - base) * stride);
+        const entries = Buffer.alloc((stop - base) * stride);
         const result = await index.read(entries, 0, entries.length, base * stride);
         if (result.bytesRead !== entries.length) throw Error("Incomplete index");
         const offset = (seq: number) => seq ? entries.readDoubleLE((seq - base - 1) * stride) : 0;
-        let stop = end;
         while (stop - start > 1 && offset(stop) - offset(start) > pageBytes) {
           if (before === undefined) stop--;
           else start++;
@@ -154,9 +173,10 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
   async function close() {
     closed = true;
     recent.length = 0;
+    pending = [];
     await release();
   }
 
-  return { time, append, page, close, get count() { return count; }, get last() { return recent.at(-1); },
+  return { time, append, page, close, get committed() { return committed; }, get count() { return count; }, get last() { return recent.at(-1); },
     get availableFrom() { return availableFrom(); }, get failed() { return failed; } };
 }

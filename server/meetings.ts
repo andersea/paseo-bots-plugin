@@ -299,7 +299,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       run.originalRead += lines.length;
       run.originalSeq = nextSeq;
       if (lines.length !== rows.length || log.failed) run.view.originalMissing = true;
-      const final = !hasMore || log.failed;
+      const final = !hasMore || (log.failed && (nextSeq >= log.committed || !rows.length));
       const complete = final && run.originalRead > 0 && run.originalRead === log.count && !run.view.originalMissing && !run.view.gap;
       if (final) {
         if (run.view.recap) {
@@ -388,8 +388,8 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         ...(item.source && { source: item.source }), native: item.native });
       if (!item.native) run.view.originalMissing = true;
     }
-    if (!batch.length) return;
     await run.log.append(batch);
+    if (!batch.length) return;
     run.wake?.();
   }
 
