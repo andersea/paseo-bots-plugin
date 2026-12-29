@@ -1,5 +1,4 @@
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { createHostChannelTransport } from "@getpaseo/client/node";
+import { DaemonClient, createHostChannelTransport } from "#server-dependencies";
 import { randomUUID } from "node:crypto";
 
 export const PLUGIN_ID = "personal-assistants";

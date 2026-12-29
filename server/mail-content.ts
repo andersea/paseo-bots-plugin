@@ -1,4 +1,4 @@
-import { convert } from "html-to-text";
+import { convert } from "#server-dependencies";
 
 export const bodyLimit = 32_000;
 

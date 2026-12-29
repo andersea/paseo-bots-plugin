@@ -36,7 +36,8 @@
       "--ignore-scripts",
       "--no-audit",
       "--no-fund"
-    ]
+    ],
+    ["node", "server/prebuild.mjs"]
   ],
   "media": [
     "assets/promo/en/02-crew.png",

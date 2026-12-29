@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { pipeline } from "node:stream/promises";
-import { fetch } from "undici";
+import { fetch } from "#server-dependencies";
 import type { McpConfig, StoredMcpEntry } from "../shared/private-mcp.ts";
 import { proxyHttpDispatcher, proxyUrlForHttp } from "./http-proxy.ts";
 

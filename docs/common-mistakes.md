@@ -1,5 +1,11 @@
 # Common mistakes
 
+## Rebuilding large dependency graphs on every plugin load
+
+Paseo checks imports and bundles both entry points when loading a directory plugin. Direct runtime imports of a large SDK, mail client or parser can bring hundreds of files back into that work. Re-export the required values through the corresponding client or server dependency entry point. Keep type imports separate, keep host modules external and preserve the SDK's protocol validation.
+
+Run `npm run prepare` and `node --test tests/plugin-build.test.mjs` to check both input budgets and the server size. For timing, run the installed host's `compileDirectoryPlugin` on clean production installs in fresh processes. Compare wall time and CPU time on the same machine. Measure preparation separately.
+
 ## Exposing a union at the root of a tool input schema
 
 A provider can validate every tool before processing the first prompt. A single incompatible input schema can block the whole session, even when the user never calls that tool. Both Zod unions and discriminated unions can produce this problem when converted to JSON Schema.

@@ -1,6 +1,7 @@
 import { decode as decodeQuotedPrintable } from "libqp";
 import { filename, readBytes, type FilePart } from "./mail-attachments.ts";
-import { ImapFlow, type FetchMessageObject, type MessageStructureObject } from "imapflow";
+import { ImapFlow } from "#server-dependencies";
+import type { FetchMessageObject, MessageStructureObject } from "imapflow";
 import type { MailEndpoint, MailHeader } from "../shared/mail.ts";
 import { bodyLimit, visibleMailText } from "./mail-content.ts";
 import { mailProxy } from "./mail-proxy.ts";

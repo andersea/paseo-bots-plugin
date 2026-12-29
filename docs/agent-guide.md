@@ -363,7 +363,7 @@ The feature list was checked against Paseo Bots 0.4.0-beta.8. Verify compatibili
 
 ## Conversation starters
 
-For release verification, prepare a clean checkout with `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` before installing the plugin locally. Confirm the client bundle resolves React DOM.
+For release verification, run `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` followed by `node server/prebuild.mjs` in a clean checkout before installing it locally. Managed installs run both steps. Normal development installs run the prebuild through `npm ci`. Run `npm run prepare` after changing either dependency entry point. Confirm React DOM resolves, the Bot sidebar loads and a scheduled task can be paused and resumed in an isolated host.
 
 On Paseo Desktop and Web, open a Bot or Team, then choose **New tab → Agent** twice. Switch between both drafts and run `/clear` in a live chat. Each visible draft should show the matching avatar, name and shortcuts or **Create a shortcut**. Check that ordinary workspaces have no Bot card. Selecting a shortcut turns the current draft into a chat in the same tab. Paseo handles model selection and sends the full instruction followed by a blank line and any typed text, together with the current attachments. Other tabs keep their drafts. Draft display requires the host's workspace deck, import pill and message input elements. Hosts without these elements show starters in empty Agent timelines only.
 

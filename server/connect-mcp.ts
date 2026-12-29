@@ -1,7 +1,5 @@
 import { z } from "zod";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { Client, StreamableHTTPClientTransport, StreamableHTTPError, AjvJsonSchemaValidator } from "#server-dependencies";
 import type { ConnectDefinition } from "../shared/connect.ts";
 import { authorizeRemote, connectFetch, refreshRemote } from "./connect-oauth.ts";
 import { ConnectError, type ConnectArgs, type ConnectCredential, type ConnectProvider, type ProviderContext } from "./connect-provider.ts";

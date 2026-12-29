@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { PNG } from "pngjs";
+import { PNG } from "#server-dependencies";
 import { parseAvatar, staticLayers } from "../shared/avatar.ts";
 
 async function webpDecoder(directory: () => Promise<string>) {
