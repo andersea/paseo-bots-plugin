@@ -21,3 +21,9 @@ A partial write to a transcript or its index must not invalidate the earlier com
 ## Dropping queued frames on stop
 
 Immediately killing a producer can discard frames it has already captured. Close its input, stop capture, drain queued output and wait for exit with a bounded timeout before finalizing the recognizer. Keep revocation immediate. Sample process memory asynchronously so measurement does not block stream consumption. Verify with the synthetic replay in the Agent guide, ending during speech and comparing each last source timestamp against the stop time.
+
+## Mistaking a blocked worker for slow recognition
+
+A native helper that repeatedly writes to an undrained pipe can stall after a predictable number of calls. Nonblocking mode on the read end does not protect the writer. Keep each pointer probe independent, bound its write to one byte and close both descriptors. Reproduce with full utterances without memory sampling and check where the worker waits. A signal sent by a deadline handler is distinct from a spontaneous exit. Track the initiating failure separately from the eventual exit code or signal. Never log protocol bodies, PCM or transcript text.
+
+Run `node --experimental-strip-types --test tests/doubao-worker.test.mjs` for failure classification and the [Agent guide](agent-guide.md#local-chinese-meetings) soak for single-process acceptance. Count launches as well as sampled PIDs. Keep intentional fault injection out of the memory run.

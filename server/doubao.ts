@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TranscriptLine } from "./meetings.ts";
+
+const failures = channel("paseo.bots.doubao.worker");
 
 export function offlineWorker(binary: string) {
   function launch() {
@@ -12,17 +15,35 @@ export function offlineWorker(binary: string) {
     const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
     const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     const kill = () => child.kill("SIGKILL");
-    child.once("error", kill);
-    child.stdin.on("error", kill);
+    let reason: "timeout" | "protocol" | "io" | undefined;
+    function fail(cause: NonNullable<typeof reason>) {
+      reason ??= cause;
+      kill();
+    }
+    child.once("error", () => fail("io"));
+    child.stdin.on("error", () => fail("io"));
     async function call(op: string, id: number, data?: Buffer) {
-      const timeout = setTimeout(kill, 5000);
+      const started = performance.now();
+      const timeout = setTimeout(() => fail("timeout"), 5000);
       try {
         child.stdin.write(JSON.stringify({ op, id, b64: data?.toString("base64") ?? "" }) + "\n");
         const reply = await replies.next();
-        if (reply.done) throw Error("engine");
+        if (reply.done) {
+          await closed;
+          throw Error("engine");
+        }
         const message = JSON.parse(reply.value);
         if (!message.ok || message.id !== id || typeof message.text !== "string") throw Error("engine");
         return message.text as string;
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) fail("protocol");
+        await closed;
+        if (!stopped) failures.publish({
+          pid: child.pid, op, id, elapsedMs: Math.round(performance.now() - started),
+          reason: reason ?? (child.signalCode ? "signal" : "exit"),
+          code: child.exitCode, signal: child.signalCode,
+        });
+        throw Error("engine");
       } finally {
         clearTimeout(timeout);
       }

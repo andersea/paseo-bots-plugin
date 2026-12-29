@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, readFile, rename, rm } from "node:fs/promises";
+import { access, readFile, readlink, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
@@ -20,6 +20,13 @@ async function engine(home: string) {
     await access(binary, constants.X_OK);
     for (const file of ["model.flute", "libaudioeffect.so", "libc++_shared.so", "libiesapplogger.so"]) {
       await access(join(dirname(binary), "offline", file), constants.R_OK);
+    }
+    const local = join(home, "plugin-data/personal-assistants/meeting-worker");
+    const resources = await readlink(join(local, "offline")).catch(() => undefined);
+    if (resources && binary === join(dirname(resources), "voicekey")) {
+      const worker = join(local, "voicekey");
+      await access(worker, constants.X_OK);
+      return worker;
     }
     return binary as string;
   } catch {
