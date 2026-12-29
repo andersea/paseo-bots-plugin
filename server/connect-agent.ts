@@ -174,10 +174,10 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
             const page = await meetings.read(paseo, agent.id, meetingId, afterSeq, signal, phase);
             return page ? { text: JSON.stringify(page) } : { isError: true, text: "Meeting read unavailable. Stop listening." };
           }
-          if (action !== "meeting_start" && action !== "meeting_status") return { isError: true, text: "Use the meeting card for Minutes." };
+          if (action !== "meeting_start" && action !== "meeting_status") return { isError: true, text: "Use the meeting card." };
           const meeting = await meetings.propose(paseo, agent.id, { environment, mode, title: candidate.data.title }, (item) => publishAfterTurn(agent.id, item));
           return meeting ? { text: "End this turn now so the meeting card can appear. Do not wait or call meeting_read yet." }
-            : { isError: true, text: "Open a chat in the Bot project to use Minutes." };
+            : { isError: true, text: "Open a chat in the Bot project to start a meeting." };
         }
         if (!await validChat(paseo, agent.id)) throw new Error("CONNECT_UNAVAILABLE");
         const connect = await service;

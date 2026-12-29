@@ -1,6 +1,6 @@
 ---
 name: minutes-meeting-notes
-description: Create one meeting recap after the final Minutes original-file page.
+description: Create one meeting recap after the final verified transcript page.
 license: MIT
 metadata:
   source: https://github.com/shangbianai/pm-meeting-notes/blob/198052ce157fff377c5fd7423e700103a7a84a4b/SKILL.md
@@ -19,7 +19,7 @@ Merge related remarks across pages. Drop filler and repetitions while preserving
 - Add `kind: "verify"` for contradictions and unanswered questions. Label the issue and explain what needs confirmation. Never resolve conflicting statements by guessing.
 - Add `kind: "action"` for each agreed task. Put its owner in `label` (or the localized equivalent of "Unassigned") and the task, deadline and priority in `text`. Mark missing deadlines as unspecified. Do not invent commitments.
 
-Use concise plain text. Every `seq` and `startSeq` must come from this meeting's original pages. Do not repeat follow-ups or open questions in the topic body. Call bot_connect once with app minutes, action meeting_publish, the same meetingId and notes in this shape.
+Microphone and system audio identify sources, never people. Keep conflicting names, numbers, negations and dates unresolved. Never combine speech across missing audio into a decision. Use concise plain text. Every `seq` and `startSeq` must come from this meeting's original pages. Do not repeat follow-ups or open questions in the topic body. Call bot_connect once with app minutes, action meeting_publish, the same meetingId and notes in this shape.
 
 ```json
 {

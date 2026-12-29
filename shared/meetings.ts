@@ -16,8 +16,10 @@ export const meetingAction = z.discriminatedUnion("action", [
   z.object({ action: z.literal("mode"), version, mode: meetingMode }),
   z.object({ action: z.enum(["reconnect", "cancel", "pause", "resume", "end", "retryStop", "recover", "recheck", "reset"]), version }),
 ]);
-const evidence = z.object({ segment: z.int().positive(), line: z.int().positive(), elapsedMs: z.int().nonnegative(), text: z.string(), original: z.string().optional() });
-const gaps = z.array(z.object({ from: z.number(), to: z.number() }).nullable()).optional();
+const source = z.enum(["mic", "system"]).optional();
+const activity = z.enum(["quiet", "speaking", "recovering"]);
+const evidence = z.object({ source, segment: z.int().positive(), line: z.int().positive(), elapsedMs: z.int().nonnegative(), text: z.string(), original: z.string().optional() });
+const gaps = z.array(z.object({ source, from: z.number(), to: z.number() }).nullable()).optional();
 const seq = z.int().positive();
 const heading = z.string().trim().min(1).max(160);
 const item = z.strictObject({
@@ -38,6 +40,9 @@ export const meetingRecap = z.object({
   pauses: z.array(z.object({ from: z.number(), to: z.number() })), gap: z.boolean(),
 });
 export const meetingSnapshot = z.object({
+  local: z.boolean().optional(),
+  audio: z.object({ mic: activity, system: activity.optional(), output: z.string().optional(),
+    backlog: z.number(), retrying: z.boolean() }).optional(),
   transcriptAvailable: z.boolean().optional(), title: meetingTitle.optional(), model: z.string().optional(),
   device: z.string().optional(), resuming: z.boolean().optional(),
   id: z.uuid(), version, name: z.string(), host: z.string(), environment: meetingEnvironment, mode: meetingMode,

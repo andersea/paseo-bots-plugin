@@ -83,9 +83,9 @@ function Choice({ theme, label, detail, checked, onPress, compact }: {
     style={({ pressed }) => appearance(pressed)}>{content}</Pressable>;
 }
 
-function gapText(copy: ReturnType<typeof meetingOutputCopy>, gaps: MeetingSnapshot["gaps"]) {
+function gapText(t: (key: "meetingMic" | "meetingSystem") => string, copy: ReturnType<typeof meetingOutputCopy>, gaps: MeetingSnapshot["gaps"]) {
   return copy.gap + " " + (gaps ?? [null]).map(range =>
-    range ? clock(range.from) + "–" + clock(range.to) : copy.unknown).join(" · ");
+    range ? (range.source ? t(range.source === "mic" ? "meetingMic" : "meetingSystem") + " " : "") + clock(range.from) + "–" + clock(range.to) + (range.source ? " (" + (range.to - range.from) + " ms)" : "") : copy.unknown).join(" · ");
 }
 
 function Transcript({ theme, agentId, id, meeting, close }: {
@@ -139,7 +139,7 @@ function Transcript({ theme, agentId, id, meeting, close }: {
         onLayout={followLatest} onContentSizeChange={followLatest}>
         {page?.lines.map(line => <View key={line.seq} style={{ ...row, alignItems: "flex-start" }}>
           <Muted theme={theme}>{clock(line.elapsedMs)}</Muted>
-          <View style={{ flex: 1, minWidth: 0 }}><ModalText theme={theme} wrap>{line.text}</ModalText></View>
+          <View style={{ flex: 1, minWidth: 0 }}><ModalText theme={theme} wrap>{line.source && t(line.source === "mic" ? "meetingMic" : "meetingSystem") + " · "}{line.text}</ModalText></View>
         </View>)}
       </ScrollView>
     </Modal.Content>
@@ -160,7 +160,7 @@ function RecapContent({ theme, data, listener, reconnect }: {
     headingAction={<Muted theme={theme}>{copy.done} · {clock(data.elapsedMs)}</Muted>}>
     {data.availableFrom && <Muted theme={theme}>{t("minutesStorage", { seq: data.availableFrom })}</Muted>}
     {data.pauses.map(({ from, to }) => <Muted key={from} theme={theme}>{copy.paused} {clock(from)}–{clock(to)}</Muted>)}
-    {data.gap && <Muted theme={theme}>{gapText(copy, data.gaps)}</Muted>}
+    {data.gap && <Muted theme={theme}>{gapText(t, copy, data.gaps)}</Muted>}
     {data.fallback && <Muted theme={theme}>{t("minutesFallback")}</Muted>}
     {data.titleSyncFailed && <Status theme={theme} text={t("minutesTitleFailed")} />}
     {data.originalMissing && <Status theme={theme} text={t("minutesOriginalMissing")} />}
@@ -269,6 +269,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
   const paused = state === "paused";
   const lost = state === "interrupted";
   const recording = state === "active";
+  const activity = { quiet: "meetingQuiet", speaking: "meetingSpeaking", recovering: "meetingRecovering" } as const;
   const change = (recording || paused) && editing;
   const blocked = paused && Boolean(issue);
   const audio = t(meeting.environment === "online" ? "minutesMixedAudio" : "minutesMicOnly");
@@ -292,7 +293,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
 
   if (state === "draft" && !beforeRecording) return <View onLayout={onLayout}>
     <FormCard theme={theme} icon="AudioLines" title={t("minutesStart")} testID="minutes-meeting"
-      headingAction={<Muted theme={theme}>Minutes · {t("connectConnected")}</Muted>}>
+      headingAction={<Muted theme={theme}>{meeting.local ? t("meetingLocal") : "Minutes · " + t("connectConnected")}</Muted>}>
       <FieldGroup theme={theme} narrow={narrow}>
         <Field theme={theme} label={t("minutesTitle")} placeholder={defaultTitle} value={title}
           maxLength={160} onChangeText={setTitle} />
@@ -303,8 +304,8 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
             checked={item === environment} onPress={() => setEnvironment(item)} />)}
         </View>
         <Muted theme={theme}>{t(environment === "online" ? "minutesOnlineHint" : "minutesOfflineHint")}</Muted>
-        {meeting.model && <Muted theme={theme}>{t("minutesModelName")} · {meeting.model}</Muted>}
-        <MinutesLanguageFields theme={theme} value={meeting.language} disabled={busy}
+        {!meeting.local && meeting.model && <Muted theme={theme}>{t("minutesModelName")} · {meeting.model}</Muted>}
+        <MinutesLanguageFields chineseOnly={meeting.local} theme={theme} value={meeting.language} disabled={busy}
           onChange={(language) => submit({ action: "language", language })} />
         <ModalText theme={theme} strong>{t("minutesBotMode", { name: meeting.name })}</ModalText>
         {modeOptions}
@@ -401,7 +402,11 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
         {!lost && <Button theme={theme} quiet label={t("minutesChange")} disabled={busy}
           onPress={() => { setMode(meeting.mode); setEditing(true); }} />}
       </View>
-      <Muted theme={theme}>{meeting.host}{meeting.model && " · " + meeting.model} · {audio}{meeting.device && " · " + t("minutesNamedMicrophone", { device: meeting.device })}{recording ? " · " + t(meeting.recovered ? "minutesRestored" : "minutesTranscriptNormal") : ""}{demo}</Muted>
+      {meeting.audio ? <>
+        <Muted theme={theme}>{meeting.host} · {t("meetingMic")} · {meeting.device} · {t(activity[meeting.audio.mic])}</Muted>
+        {meeting.audio.system && <Muted theme={theme}>{t("meetingSystem")} · {t("meetingOutput")} {meeting.audio.output} · {t(activity[meeting.audio.system])}</Muted>}
+        {(meeting.audio.retrying || meeting.audio.backlog >= 10000) && <Status theme={theme} text={t("meetingDelayed")} />}
+      </> : <Muted theme={theme}>{meeting.host}{meeting.model && " · " + meeting.model} · {audio}{meeting.device && " · " + t("minutesNamedMicrophone", { device: meeting.device })}{recording ? " · " + t(meeting.recovered ? "minutesRestored" : "minutesTranscriptNormal") : ""}{demo}</Muted>}
       <View style={wrapRow}>
         <Pressable accessibilityRole="link" onPress={onTranscript} hitSlop={4}>
           <ModalText theme={theme} color={theme.colors.accent}>{t("minutesViewLive")}</ModalText>
@@ -416,7 +421,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
       {meeting.originalMissing && <Status theme={theme} text={t("minutesOriginalMissing")} />}
       {meeting.availableFrom && <Muted theme={theme}>{t("minutesStorage", { seq: meeting.availableFrom })}</Muted>}
       {recording && meeting.remoteMissing && <ModalText theme={theme} wrap>{t("minutesSilent")}</ModalText>}
-      {meeting.gap && <ModalText theme={theme} wrap>{gapText(copy, meeting.gaps)}</ModalText>}
+      {meeting.gap && <ModalText theme={theme} wrap>{gapText(t, copy, meeting.gaps)}</ModalText>}
       {error}
       <View style={footer}>
         <Button theme={theme} quiet minTouchHeight={44} label={t(lost ? "minutesRecover" : paused ? "minutesResume" : "minutesPause")} busy={busy}

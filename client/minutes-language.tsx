@@ -9,15 +9,15 @@ const recognition = { en: "minutesLangEnglish", zh: "minutesLangChinese", auto: 
 const output = { english: "minutesLangEnglish", simplified: "minutesLangSimplified", traditional: "minutesLangTraditional",
   original: "minutesLangOriginal" } as const;
 
-export function MinutesLanguageFields({ theme, value, disabled, onChange }: {
-  theme: Theme; value: MinutesLanguage; disabled?: boolean; onChange(value: MinutesLanguage): void;
+export function MinutesLanguageFields({ theme, value, disabled, chineseOnly, onChange }: {
+  theme: Theme; value: MinutesLanguage; disabled?: boolean; chineseOnly?: boolean; onChange(value: MinutesLanguage): void;
 }) {
   const { t } = useTranslation(messages);
   const { narrow, onLayout } = useFieldLayout();
   return <View onLayout={onLayout} testID="minutes-language-fields">
     <View style={{ flexDirection: narrow ? "column" : "row", gap: 12 }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <SelectField theme={theme} label={t("minutesRecognition")} value={value.recognition} disabled={disabled}
+        <SelectField theme={theme} label={t("minutesRecognition")} value={value.recognition} disabled={disabled || chineseOnly}
           choices={minutesRecognition.options.map((option) => ({ value: option, label: t(recognition[option]) }))}
           onChange={(recognition) => onChange({ ...value, recognition })} />
       </View>

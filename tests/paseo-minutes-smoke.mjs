@@ -4,14 +4,16 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
+import { createOwnerIpcClient } from "../server/schedules.ts";
 import { execCommand } from "@getpaseo/plugin/server";
 
 assert.ok(process.env.PASEO_HOME, "Set PASEO_HOME to the isolated replay host");
-const { listen, home } = JSON.parse((await execCommand("paseo", ["daemon", "status", "--json"])).stdout);
+const { listen, home, ownerEndpoint } = JSON.parse((await execCommand("paseo", ["daemon", "status", "--json"])).stdout);
 assert.match(listen, /^127\.0\.0\.1:/u);
-const client = createHostClient(listen, {
+const client = (ownerEndpoint ? createOwnerIpcClient : createHostClient)(ownerEndpoint ?? listen, {
   clientId: randomUUID(), clientType: "cli", reconnect: { enabled: false },
-  localCredential: async () => (await readFile(join(home, "local-credential"), "utf8")).trim(),
+  localCredential: ownerEndpoint ? undefined
+    : async () => (await readFile(join(home, "local-credential"), "utf8").catch(() => "")).trim() || undefined,
 });
 const call = (method, input) => client.invokePluginRpc("personal-assistants", method, input);
 const meeting = (agentId, input) => call("bot-minutes-meeting", { agentId, ...input });
@@ -21,7 +23,10 @@ try {
   const paseo = createPaseoApi(client);
   const bots = [];
   const existing = (await call("assistants", { op: "list" })).bots;
-  const scenarios = [
+  const scenarios = process.env.PASEO_BOTS_MEETING_REPLAY ? [
+    { name: "中文评审", environment: "online", mode: "listen" },
+    { name: "Workshop", environment: "offline", mode: "called" },
+  ] : [
     { name: "Da5id", environment: "online", mode: "listen" },
     { name: "Minutes QA observer", environment: "offline", mode: "called" },
   ];
@@ -36,6 +41,10 @@ try {
     const agentId = opened.agent.id;
     const { meeting: draft } = await meeting(agentId, { replayDraft: true, environment, mode });
     assert.ok(draft?.simulated);
+    if (process.env.PASEO_BOTS_MEETING_REPLAY) {
+      assert.ok(draft.local);
+      assert.deepEqual(draft.language, { recognition: "zh", output: "simplified" });
+    }
     bots.push({ name, agentId, draftId: draft.id });
   }
   const [first, second] = bots;

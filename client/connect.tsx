@@ -417,7 +417,7 @@ export function ConnectSettings({ theme, hostId, mailInitially }: { theme: Theme
     <SettingsCardGrid>
       {connectSettingsApps.map((app) => {
         const item: ConnectState | undefined = startingApp === app ? { kind: "starting" } : query.data?.[app];
-        if (!item) return null;
+        if (!item || (app === "minutes" && item.kind !== "connected")) return null;
         const name = appName(app, t);
         if (app === "obsidian") {
           if (item.kind !== "connected") return <ObsidianConnect key={app} theme={theme} ui={ui} />;
