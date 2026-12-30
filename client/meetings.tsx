@@ -135,6 +135,14 @@ export function Transcript({ theme, agentId, id, meeting, close, inline }: {
   };
   const followLatest = () => { if (follow.current) scroll.current?.scrollToEnd({ animated: false }); };
   const title = t(state === "done" ? "minutesTranscript" : "minutesLiveTitle");
+  const PageAction = inline ? TextAction : Button;
+  const pagination = page && (page.hasEarlier || cursor) && <View style={inline ? { ...row, gap: 16 } : wrapRow}>
+    {page.hasEarlier && <PageAction theme={theme} quiet label={t("minutesEarlier")}
+      onPress={() => navigate({ afterSeq: 0, beforeSeq: page.lines[0].seq })} />}
+    {cursor && page.hasMore && <PageAction theme={theme} quiet label={t("minutesLater")}
+      onPress={() => navigate({ afterSeq: page.nextSeq })} />}
+    {cursor && <PageAction theme={theme} quiet label={t("minutesLatest")} onPress={() => navigate()} />}
+  </View>;
   const content = <>
       {notice === "minutesStopping" ? <MeetingProgress theme={theme} label={t(notice)} />
         : notice && <Muted theme={theme}>{t(notice)}</Muted>}
@@ -143,13 +151,7 @@ export function Transcript({ theme, agentId, id, meeting, close, inline }: {
           value={cursor && !cursor.beforeSeq ? String(cursor.afterSeq + 1) : ""}
           choices={meeting.citations.map(({ seq, elapsedMs, label }) => ({ value: String(seq), label: clock(elapsedMs) + " · " + label }))}
           onChange={seq => navigate({ afterSeq: Number(seq) - 1 })} />}
-      {page && (page.hasEarlier || cursor) && <View style={wrapRow}>
-        {page.hasEarlier && <Button theme={theme} quiet label={t("minutesEarlier")}
-          onPress={() => navigate({ afterSeq: 0, beforeSeq: page.lines[0].seq })} />}
-        {cursor && page.hasMore && <Button theme={theme} quiet label={t("minutesLater")}
-          onPress={() => navigate({ afterSeq: page.nextSeq })} />}
-        {cursor && <Button theme={theme} quiet label={t("minutesLatest")} onPress={() => navigate()} />}
-      </View>}
+      {!inline && pagination}
       <ScrollView key={JSON.stringify(cursor)} ref={scroll} testID="minutes-transcript" style={inline ? { flexGrow: 0, flexShrink: 1 } : { flex: 1 }} contentContainerStyle={{ gap: 10 }}
         scrollEventThrottle={16} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
           follow.current = contentSize.height - layoutMeasurement.height - contentOffset.y <= 1;
@@ -162,8 +164,11 @@ export function Transcript({ theme, agentId, id, meeting, close, inline }: {
       </ScrollView>
   </>;
   if (inline) return <View style={{ flexShrink: 1, minHeight: 0, padding: 16, gap: 12 }}>
-    <View style={{ ...row, justifyContent: "space-between" }}>
-      <ModalText theme={theme} strong>{title}</ModalText>
+    <View style={{ ...row, gap: 16 }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <ModalText theme={theme} strong numberOfLines={1}>{cursor ? t("minutesHistoryTitle") : title}</ModalText>
+      </View>
+      {pagination}
       <TextAction theme={theme} label={t("meetingBack")} onPress={close} />
     </View>
     {content}

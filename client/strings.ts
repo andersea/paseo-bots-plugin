@@ -121,6 +121,7 @@ export const translations = {
   minutesStorage: ["Temporary file unavailable. Transcript starts at line {{seq}}.", null, "临时文件异常，转写从第 {{seq}} 行起可读。"],
   meetingBack: ["Back", null, "返回"],
   minutesLiveTitle: ["Live transcript", null, "实时原文"],
+  minutesHistoryTitle: ["History", null, "历史"],
   minutesWaiting: ["Waiting for speech…", null, "等待转写…"],
   minutesListenerStarting: ["Bot connecting…", null, "Bot 正在接入…"],
   minutesListenerRecording: ["Bot interrupted · still recording", null, "Bot 监听中断，仍在录音"],
