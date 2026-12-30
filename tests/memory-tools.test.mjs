@@ -131,6 +131,24 @@ test("scheduled runs receive read-only bot_mem_* tools while interactive bots re
   assert.equal(afterReset.memories.length, 1);
 });
 
+test("memory extraction choices with cleared overrides pass the host settings write contract", async () => {
+  await loadPlugin();
+  const { settingsRpc } = await import("@getpaseo/plugin");
+  const { approvalSettings } = await import("../shared/approval-settings.ts");
+  const { write } = settingsRpc(approvalSettings.id);
+  for (const choice of [
+    { provider: "pi", model: "org/model" },
+    { provider: "future", model: "other", options: { enabled: false }, thinkingOptionId: "high" },
+    { provider: "pi" },
+  ]) {
+    const values = approvalSettings.schema.parse({
+      memoryExtractorModel: { model: undefined, thinkingOptionId: undefined, modeId: undefined, options: undefined, ...choice },
+    });
+    const input = write.input.parse({ revision: "1", values });
+    assert.deepEqual(input.values.memoryExtractorModel, choice);
+  }
+});
+
 test("host memory extraction stays automatic for existing settings and cleared choices", async () => {
   await loadPlugin();
   const { approvalSettings } = await import("../shared/approval-settings.ts");
@@ -177,7 +195,10 @@ test("memory extractor skips explicit memory and Bot creation tools and processe
         helperRuns++;
         return {
           id: "helper-1",
-          run: async () => ({ status: "idle" }),
+          run: async (prompt) => {
+            if (typeof responseText === "function") responseText = responseText(prompt);
+            return { status: "idle" };
+          },
           timeline: {
             refetch: async () => ({ entries: [{ turnId: "h1", item: { type: "assistant_message", text: responseText } }] }),
           },
@@ -300,6 +321,54 @@ test("memory extractor skips explicit memory and Bot creation tools and processe
   assert.equal(items.length, 1);
   assert.equal(items[0].category, "preferences");
   assert.equal(items[0].l0, "对外客户周报使用英文并隐去内部禅道编号");
+
+  await t.test("memory extraction isolates invalid operations and logs only field names", async (t) => {
+    const warnings = [];
+    t.mock.method(console, "warn", (...args) => warnings.push(args));
+    const extract = (operations) => extractTurnMemories({
+      ...input, botId: "mixed", turnId: "mixed", memoryExtractorModel: null,
+      paseo: mockPaseo([
+        { turnId: "mixed", item: { type: "user_message", text: "I prefer weekly reports." } },
+      ], JSON.stringify({ operations })),
+    });
+    const valid = { action: "add", category: "preferences", l0: "Weekly reports", l2: "Send weekly reports." };
+    const invalid = { action: "add", category: "private-category", l0: "private-text" };
+    assert.equal(await extract([invalid, valid, { ...valid, tags: Array(11).fill("private-tag") }]), true);
+    assert.deepEqual((await memory.listEntries("mixed")).map(item => item.l0), ["Weekly reports"]);
+    const log = JSON.stringify(warnings);
+    for (const field of ["category", "l2", "tags"]) assert.ok(log.includes(field));
+    assert.doesNotMatch(log, /private-|reports/);
+    assert.equal(await extract([invalid]), false);
+    assert.equal(await extract([...Array(6).fill({ action: "noop" }), { ...valid, l0: "Extra", l2: "Extra" }]), false);
+    assert.equal((await memory.listEntries("mixed")).length, 1);
+  });
+
+  for (const action of ["update", "merge"]) {
+    await t.test(`automatic ${action} sees complete details and cannot replace omitted details`, async () => {
+      const botId = `backup-${action}`;
+      const seed = async (l0, l2) => (await memory.upsert(botId, {
+        mode: "add", category: "facts", l0, l1: l0, l2,
+      })).entry;
+      const short = await seed("Backup schedule", "Backup at 02:00. Skip Sundays.");
+      const long = await seed("Backup storage", "Offline copy. ".repeat(2000));
+      const paseo = mockPaseo([
+        { turnId: "backup", item: { type: "user_message", text: "Move backup to 03:00" } },
+      ], (prompt) => {
+        assert.ok(prompt.includes(short.id) && prompt.includes(long.id));
+        assert.ok(!prompt.includes("Offline copy."));
+        const l2 = prompt.includes(short.l2) ? short.l2.replace("02:00", "03:00") : "Backup at 03:00.";
+        return JSON.stringify({ operations: [long, short].map(({ id }) => ({
+          action, targetId: id, category: "facts", l2,
+        })) });
+      });
+      assert.equal(await extractTurnMemories({
+        ...input, botId, paseo, turnId: "backup", memoryExtractorModel: null,
+      }), true);
+      const saved = await memory.listEntries(botId);
+      assert.equal(saved.find(item => item.id === short.id).l2, "Backup at 03:00. Skip Sundays.");
+      assert.equal(saved.find(item => item.id === long.id).revision, 1);
+    });
+  }
 
   // Extractor does not overwrite concurrent user edit (revision conflict) and isolates errors per operation
   const userEdited = await memory.upsert("primary", {

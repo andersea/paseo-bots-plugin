@@ -691,12 +691,13 @@ export default function contribute(server: PluginServerContext) {
 
   type OpenedChat = { handle: ReturnType<Paseo["agents"]["ref"]>; navigationOnly?: boolean };
 
-  async function reuseBotChat(paseo: Paseo, bot: Assistant, cwd: string, purpose: "sidebar" | "main" = "main"): Promise<OpenedChat | undefined> {
+  async function reuseBotChat(paseo: Paseo, bot: Assistant, cwd: string, purpose: "sidebar" | "main" | "schedule" = "main"): Promise<OpenedChat | undefined> {
     const store = await ready;
     const strictChat = (await store.readMcp(bot.id)).revision !== 0;
     const projectRoot = join(await dataPath, "bots");
     const eligible = (agent: ListedAgent) => {
       if (agent.id === bot.agentId || agent.cwd !== cwd || !foregroundDelegationSource(agent)) return false;
+      if (purpose === "schedule" && (agent.metadata?.[TEAM] || hasDelegationMarkers(agent))) return false;
       if (purpose === "sidebar" && hasDelegationMarkers(agent)) {
         return (agent.metadata?.[DELEGATION_BOT_KEY] ?? agent.metadata?.[BOT_METADATA_KEY]) === bot.id;
       }
@@ -757,7 +758,7 @@ export default function contribute(server: PluginServerContext) {
     const agent = pending.agentId !== bot.agentId ? (await handle.refresh())?.agent : undefined;
     if (agent?.id === pending.agentId && agent.workspaceId === pending.workspaceId &&
         agent.status !== "error" && agent.metadata?.[BOT_METADATA_KEY] === bot.id && foregroundDelegationSource(agent) &&
-        !hasDelegationMarkers(agent) && isBotMember(store, bot, agent)) {
+        !agent.metadata?.[TEAM] && !hasDelegationMarkers(agent) && isBotMember(store, bot, agent)) {
       const workspace = await paseo.workspaces.ref(pending.workspaceId).refresh();
       if (workspace?.id === pending.workspaceId && isBotWorkspace(workspace, cwd, join(await dataPath, "bots"))) {
         return { handle, workspaceId: pending.workspaceId };
@@ -766,10 +767,21 @@ export default function contribute(server: PluginServerContext) {
     await store.clearChatCreation(bot.id);
   }
 
-  async function open(paseo: Paseo, bot: Assistant, purpose: "sidebar" | "main" = "main"): Promise<OpenedChat> {
+  async function eligibleScheduleChat(bot: Assistant, chat: Awaited<ReturnType<typeof chatState>>) {
+    const { state, reusable } = chat;
+    const tag = state?.metadata?.[BOT_METADATA_KEY];
+    return Boolean(reusable && state && state.id === bot.agentId && state.status !== "error" &&
+      foregroundDelegationSource(state) && !hasDelegationMarkers(state) && !state.metadata?.[TEAM] &&
+      (tag === undefined || tag === bot.id) && isBotMember(await ready, bot, state) && await canReuseMain(bot, state));
+  }
+
+  async function open(paseo: Paseo, bot: Assistant, purpose: "sidebar" | "main" | "schedule" = "main"): Promise<OpenedChat> {
     const store = await ready;
-    const { cwd, existing, state, legacy, reusable, shared } = await chatState(paseo, bot);
-    if (reusable && state && (hasDelegationMarkers(state) || await canReuseMain(bot, state))) {
+    const chat = await chatState(paseo, bot);
+    const { cwd, existing, state, reusable, shared } = chat;
+    const legacy = purpose === "schedule" ? null : chat.legacy;
+    if (reusable && state && (purpose === "schedule" ? await eligibleScheduleChat(bot, chat)
+        : hasDelegationMarkers(state) || await canReuseMain(bot, state))) {
       if (!bot.mcpMainUnverified && shared && bot.mcpChatWorkspaceId !== shared.id) {
         await store.bind(bot.id, reusable.id, true, shared.id);
       }
@@ -1251,8 +1263,9 @@ export default function contribute(server: PluginServerContext) {
       restoredOpenChats = true;
       for (const bot of bots) {
         if (!bot.agentId) continue;
-        const agent = paseo.agents.ref(bot.agentId);
-        void restoreReports(paseo, bot.id, agent);
+        const host = backgroundPaseo ?? paseo;
+        const agent = host.agents.ref(bot.agentId);
+        void restoreReports(host, bot.id, agent);
         void reviewTimeline.restore(agent);
       }
     }
@@ -1270,7 +1283,7 @@ export default function contribute(server: PluginServerContext) {
         await delay(15_000, undefined, { signal: lifetime.signal, ref: false });
         const owners = new Map<string, string>();
         for (const bot of await (await ready).list()) {
-          if (bot.agentId) for (const id of bot.scheduleIds ?? []) owners.set(id, bot.id);
+          if (!bot.archivedAt) for (const id of bot.scheduleIds ?? []) owners.set(id, bot.id);
         }
         for (const id of observed.keys()) if (!owners.has(id)) observed.delete(id);
         const directory = join(await dataPath, "bots");
@@ -2351,6 +2364,7 @@ export default function contribute(server: PluginServerContext) {
       if (bot && !bot.archivedAt) return "bot:" + bot.id;
     },
   });
+  if (backgroundPaseo) watchScheduleLaunchFailures(backgroundPaseo);
   if (backgroundPaseo) void starters.recover(backgroundPaseo).catch(() => console.warn("Could not restore starter reviews"));
   if (backgroundPaseo) void teams.recover(backgroundPaseo).catch(error => console.warn("Team recovery", error));
   const teamDraft = botTool("team_draft", "Propose a Team for user review. A Team requires at least two distinct available local Bots. Pass name, instructions, local Bot IDs in members, uncertain names in missing, and optional firstTask. To revise pass version and changed fields only. Never confirm.", teams.proposal,
@@ -2970,7 +2984,11 @@ export default function contribute(server: PluginServerContext) {
       const saved = await store.read(botId);
       const bot = await (await ready).get(botId);
       let unreadLaunchFailure = false;
-      if (bot.agentId === agent.id && bot.scheduleIds?.length) {
+      const main = bot.agentId === agent.id;
+      const recoverSchedules = main && (bot.scheduleIds?.length || saved.some(item =>
+        item.agentId === agent.id && item.id.startsWith("schedule:"))) && !bot.archivedAt &&
+        await eligibleScheduleChat(bot, await chatState(paseo, bot));
+      if (recoverSchedules && bot.scheduleIds?.length) {
         const owner = await taskOwner(bot);
         const runs = await withLocalDaemon((client) => finishedScheduleRuns(client, owner)).catch((error) => {
           console.warn("Could not read scheduled run history", bot.id, error);
@@ -3006,35 +3024,45 @@ export default function contribute(server: PluginServerContext) {
           await store.write(botId, saved);
         }
       }
-      await restoreScheduleTimeline(agent, saved.filter(({ agentId, eventTargetUnavailable }) =>
-        agentId === agent.id && !eventTargetUnavailable));
+      await restoreScheduleTimeline(agent, saved.filter(({ id, agentId, eventTargetUnavailable }) =>
+        agentId === agent.id && !eventTargetUnavailable && (!main || recoverSchedules || !id.startsWith("schedule:"))));
       if (unreadLaunchFailure && await (await ready).recordResult(bot.id, agent.id, true)) notify();
     }).catch((error) => console.warn("Could not restore scheduled reports", agent.id, error));
   }
 
   function deliverResult(paseo: Paseo, run: ScheduledRun, name: string | null, state: ScheduleReport["data"]["state"], text: string,
     runAgentId?: string, startedAt?: string) {
-    return serializeReports(async () => {
+    return serialized(() => serializeReports(async () => {
       const store = await ready;
       const bot = (await store.list()).find((item) => item.id === run.botId);
-      const agentId = bot?.agentId;
-      if (!bot || !agentId) return;
-      const agent = paseo.agents.ref(agentId);
+      if (!bot || bot.archivedAt) return;
       const reports = await reportStore;
       const saved = await reports.read(bot.id);
       const id = "schedule:" + run.runId;
-      if (saved.some((item) => item.id === id)) {
-        await restoreScheduleTimeline(agent, saved.filter((item) => item.id === id && item.agentId === agentId));
-        return;
+      const prior = saved.find((item) => item.id === id);
+      if (prior) {
+        const previous = paseo.agents.ref(prior.agentId);
+        if ((await previous.refresh())?.agent &&
+            !(await missingTimelineItems(previous.timeline, SCHEDULE_RESULT_KIND, [prior])).length) return;
       }
       const { scheduleId } = run;
-      if (scheduleId) {
-        const schedule = await withLocalDaemon(async (client) => (await client.scheduleInspect({ id: scheduleId })).schedule)
-          .catch(() => null);
-        if (schedule) {
-          name = schedule.name ?? name;
-          startedAt = schedule.runs.find(({ id }) => id === run.runId)?.startedAt ?? startedAt;
-        }
+      const schedule = scheduleId && await withLocalDaemon(async (client) =>
+        (await client.scheduleInspect({ id: scheduleId })).schedule).catch(() => null);
+      const nativeRun = schedule && schedule.runs.find(({ id }) => id === run.runId);
+      if (schedule) name = schedule.name ?? name;
+      if (nativeRun) startedAt = nativeRun.startedAt ?? startedAt;
+
+      // Persisted runner metadata alone cannot authorize delivery or chat creation.
+      if (runAgentId && !runners.has(runAgentId) && (!scheduleId || !bot.scheduleIds?.includes(scheduleId) ||
+          !nativeRun || nativeRun.agentId !== runAgentId)) return;
+      const { handle: agent } = await open(paseo, bot, "schedule");
+      const agentId = agent.id;
+      if (prior) {
+        prior.agentId = agentId;
+        await reports.write(bot.id, saved);
+        await restoreScheduleTimeline(agent, [prior]);
+        if (await store.recordResult(bot.id, agentId, prior.data.state === "failed", prior.data.permissionStopped)) notify();
+        return;
       }
       const mailStatuses = scheduleId && runAgentId
         ? (await (await mailSend).result(bot.id, runAgentId)).map(({ status }) => status) : [];
@@ -3046,7 +3074,7 @@ export default function contribute(server: PluginServerContext) {
       await reports.write(bot.id, [...saved, report]);
       await appendScheduleReport(agent, report);
       if (await store.recordResult(bot.id, agentId, state === "failed", state === "permission" ? true : undefined)) notify();
-    });
+    }));
   }
 
   // The official daemon restricts plugin timeline writes to the plugin's own
@@ -3284,6 +3312,10 @@ export default function contribute(server: PluginServerContext) {
         });
         if (text === null) return; // Report recovery can retry after the host archives the runner.
         await deliverResult(paseo, run, agent.title, "completed", text, agent.id, scheduledStarts.get(agent.id));
+      } catch (error) {
+        reportedRunners.delete(agent.id);
+        if (permission !== undefined) scheduledPermissionActions.set(agent.id, permission);
+        throw error;
       } finally {
         deliveringRuns.delete(run.runId);
         notify();
