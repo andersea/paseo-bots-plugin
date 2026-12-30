@@ -1334,14 +1334,19 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const agent = { id: "scheduled-agent", cwd, title: "Weekly", background: true, metadata: {
       "personal-assistants.schedule-run": { botId: "primary", runId: "weekly-run", scheduleId: "weekly" },
     } };
+    const store = createStore(join(root, ".."), false);
+    await store.setSchedule("primary", "weekly", true);
+    await open({ request: request(agent.id, {}, { cwd: root, background: true,
+      labels: { "paseo.schedule-id": "weekly", "paseo.schedule-run": "weekly-run" } }) }, { paseo });
+    await store.setSchedule("primary", "weekly", false);
     await turnBefore({ agent, turnId: "weekly-turn" });
-    const request = { id: "test", name: "send", title: "Send a report", description: "Send the report to the release channel" };
+    const permission = { id: "test", name: "send", title: "Send a report", description: "Send the report to the release channel" };
     await Promise.all([
-      permissionBefore({ agent, request }, { paseo }),
+      permissionBefore({ agent, request: permission }, { paseo }),
       turnAfter({ agent, turnId: "weekly-turn", outcome: { kind: "failed", error: { message: "canceled" } } }, { paseo }),
     ]);
     await closeAfter({ agent });
-    await permissionBefore({ agent, request }, { paseo });
+    await permissionBefore({ agent, request: permission }, { paseo });
     const reports = reportEntries.map(({ item }) => item).filter(({ id }) => id === "schedule:weekly-run");
     assert.equal(reports.length, 1);
     const { data } = reports[0];
