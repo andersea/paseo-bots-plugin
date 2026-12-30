@@ -54,7 +54,7 @@ If Ally lacks tools for chat-based setup or delegation, enable **Inject Paseo to
 
 **Take meeting notes.** On the Mac running your Paseo host, install Minutes and connect its CLI under **Settings → Plugins → Paseo Bots → Connect apps → Minutes**. In a Bot chat, ask “Start an in-person meeting in listen mode.” Choose the recognition and output languages, then confirm recording. Follow the live transcript as you talk. After you end the meeting, the Bot posts timestamped notes in the same chat as an HTML card, with a text fallback on older hosts.
 
-**Assign the follow-up.** In the sidebar’s Bot section, choose **+ → New Team**, select at least two Bots on the same host, and give the Team instructions. Open the Team chat and share the relevant action items and materials yourself. The Team does not automatically receive the meeting transcript or tasks.
+**Assign the follow-up.** In the sidebar’s **Bots** section, choose **+ → New Team**, select at least two Bots on the same host, and give the Team instructions. Open the Team chat and share the relevant action items and materials yourself. The Team does not automatically receive the meeting transcript or tasks.
 
 For example, share a screenshot of the launch page with a Team that includes Bots named Review and Design, then send this request.
 

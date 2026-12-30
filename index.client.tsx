@@ -75,7 +75,7 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const installation = { client, useScopes: reviews.useScopes, openSettings: openPluginSettings,
-    register: () => client.addSidebarHeaderItem({ id: "assistants", title: messages.message("assistants"), Component: Sidebar }) };
+    register: () => client.addSidebarHeaderItem({ id: "assistants", title: messages.message("sidebarTitle"), Component: Sidebar }) };
   const removeSidebar = registerSidebar(installation);
   function Settings(props: import("@getpaseo/plugin/client").PluginSurfaceProps) {
     const initial = mailRequest;
