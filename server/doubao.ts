@@ -94,7 +94,7 @@ export function offlineWorker(binary: string) {
 export type Source = "mic" | "system";
 type Turn = {
   source: Source; start: number; end: number; frames: Buffer[]; quiet: number; ready: boolean;
-  sent: number; preview: string; retried?: boolean;
+  sent: number; preview: string; retried?: "empty" | "failed";
 };
 export type Gap = { source: Source; from: number; to: number };
 
@@ -160,6 +160,7 @@ export function createSpeech(worker: Stream, changed?: (final: boolean) => void)
     while (runnable()) {
       const turn: Turn = active ?? pending[0];
       const { source, start: offsetMs } = turn;
+      let text: string | undefined;
       try {
         if (active !== turn) {
           active = turn;
@@ -177,9 +178,10 @@ export function createSpeech(worker: Stream, changed?: (final: boolean) => void)
           }
           continue;
         }
-        const text = (await worker.end()).trim().slice(0, 4000);
+        text = (await worker.end()).trim().slice(0, 4000);
         if (active !== turn) continue;
-        if (truncated(turn.preview, text)) throw Error("Incomplete transcript");
+        // Two successful empty results retract a provisional draft.
+        if (!(text === "" && turn.retried === "empty") && truncated(turn.preview, text)) throw Error("Incomplete transcript");
         const end = turn.end;
         if (text) {
           if (rows.length >= 500) {
@@ -196,7 +198,7 @@ export function createSpeech(worker: Stream, changed?: (final: boolean) => void)
       } catch {
         if (active !== turn) continue;
         if (!turn.retried) {
-          turn.retried = true;
+          turn.retried = text === "" ? "empty" : "failed";
           turn.sent = 0;
           active = undefined;
           await delay(500);

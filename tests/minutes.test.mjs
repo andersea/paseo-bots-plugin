@@ -1351,6 +1351,20 @@ test("an empty meeting needs no recap", async t => {
   assert.equal(sends.length, 0);
 });
 
+test("a lost segment and the integrity of the surviving originals are reported separately", async t => {
+  const { tail, sessions, owner, id, act, pull } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "第一句"), localLine(3, "第三句"));
+  await act("end");
+  await settle();
+  const original = await pull();
+  assert.equal(original.originalComplete, false);
+  assert.equal(original.originalRead, 2);
+  const { recap } = sessions.status(owner, id);
+  assert.equal(recap.gap, true);
+  assert.deepEqual(recap.gaps, [{ from: 1000, to: 3000 }]);
+  assert.ok(!recap.originalMissing);
+});
+
 test("a new meeting takes priority over pending notes", async t => {
   const { tail, sessions, owner, act, id } = await listenerFixture(t, { local: true });
   tail.push(localLine(1, "周五确认"));

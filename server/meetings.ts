@@ -387,16 +387,16 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       run.originalSeq = nextSeq;
       if (lines.length !== rows.length || log.failed) run.view.originalMissing = true;
       const final = !hasMore || (log.failed && (nextSeq >= log.committed || !rows.length));
-      const complete = final && run.originalRead > 0 && run.originalRead === log.count && !run.view.originalMissing && !run.view.gap;
+      const verified = run.originalRead > 0 && run.originalRead === log.count && !run.view.originalMissing;
       if (final) {
         if (run.view.recap) {
           run.view.recap.hasText = run.originalRead > 0;
-          if (!complete && log.count > 0) run.view.recap.originalMissing = true;
+          if (!verified && log.count > 0) run.view.recap.originalMissing = true;
         }
         await finish(run, "finished");
       }
       return { ...common, lines, nextSeq, hasMore: !final, nextPhase: "original", final,
-        source: driver.local ? "Doubao" : run.finalLog ? "Minutes transcript" : "Minutes JSONL", rejectedSegments: [...run.rejectedSegments], originalRead: run.originalRead, originalComplete: complete };
+        source: driver.local ? "Doubao" : run.finalLog ? "Minutes transcript" : "Minutes JSONL", rejectedSegments: [...run.rejectedSegments], originalRead: run.originalRead, originalComplete: final && verified && !run.view.gap };
     } catch (error) {
       await finish(run, "interrupted");
       throw error;

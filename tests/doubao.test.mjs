@@ -417,3 +417,40 @@ test("stream retries send the whole utterance once and never publish a truncated
   assert.deepEqual(speech.read().map(row => row.text), ["我们今天决定暂时不发布。"]);
   assert.deepEqual(speech.gaps(), []);
 });
+
+test("quiet audio and a retracted draft between sentences leave no missing speech", async () => {
+  const finals = ["核对原文。", "", "", "保留手动输入。"];
+  const speech = createSpeech({
+    async begin() {},
+    async chunk() { return "嗯"; },
+    async end() { return finals.shift(); },
+  });
+  const mic = audioTrack("mic", speech);
+  const sound = Buffer.alloc(640, 3);
+  mic.receive(1, 0, sound);
+  mic.receive(1, 20, Buffer.alloc(14000 * 32));
+  mic.receive(1, 14020, sound);
+  mic.receive(1, 14040, Buffer.alloc(3200 * 32));
+  mic.receive(1, 17240, sound);
+  await speech.finish();
+  assert.deepEqual(speech.read().map(row => row.text), ["核对原文。", "保留手动输入。"]);
+  assert.deepEqual(speech.gaps(), []);
+  assert.equal(speech.incomplete(), false);
+});
+
+test("a blank first pass can recover speech and an engine failure still reports a gap", async () => {
+  const finals = ["", "不发布。"];
+  const speech = createSpeech({
+    async begin() {},
+    async chunk() { return "不发布"; },
+    async end() {
+      if (!finals.length) throw Error("engine");
+      return finals.shift();
+    },
+  });
+  speech.push("mic", 0, Buffer.alloc(640, 3));
+  speech.push("system", 40, Buffer.alloc(640, 3));
+  await speech.finish();
+  assert.deepEqual(speech.read().map(row => row.text), ["不发布。"]);
+  assert.deepEqual(speech.gaps(), [{ source: "system", from: 40, to: 60 }]);
+});

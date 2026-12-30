@@ -16,7 +16,9 @@ Run `node --experimental-strip-types --test tests/agent-scope.test.mjs tests/mai
 
 ## Blocking one audio source on another
 
-A silent frame still advances the capture clock. Missing callbacks do not. Waiting for another frame to finish a stalled source can hold up every later utterance on a shared recognizer. Flush partial PCM, release the pending sentence on the watchdog signal and measure the missing interval from capture timestamps when the source returns. Keep the other track running. Run `node --experimental-strip-types --test tests/doubao.test.mjs` to check overlap, stalled input, partial frames, queue limits and recovery.
+A silent frame still advances the capture clock. Missing callbacks do not. A provisional word can disappear when the recognizer finalizes background noise. Retry an empty result after a draft and discard the draft if both successful passes return no text. Test uninterrupted quiet, recovered speech and real dropouts in [the speech tests](../tests/doubao.test.mjs). Track missing intervals independently of whether the retained original rows passed verification in [the meeting tests](../tests/minutes.test.mjs).
+
+Waiting for another frame to finish a stalled source can hold up every later utterance on a shared recognizer. Flush partial PCM, release the pending sentence on the watchdog signal and measure the missing interval from capture timestamps when the source returns. Keep the other track running. Run `node --experimental-strip-types --test tests/doubao.test.mjs` to check overlap, stalled input, partial frames, queue limits and recovery.
 
 Let each recovery attempt wait for its first frame or a deadline before rebuilding the same source. Replacing a pending stream at every poll can keep slow devices offline indefinitely.
 
