@@ -131,6 +131,24 @@ test("scheduled runs receive read-only bot_mem_* tools while interactive bots re
   assert.equal(afterReset.memories.length, 1);
 });
 
+test("memory extraction choices with cleared overrides pass the host settings write contract", async () => {
+  await loadPlugin();
+  const { settingsRpc } = await import("@getpaseo/plugin");
+  const { approvalSettings } = await import("../shared/approval-settings.ts");
+  const { write } = settingsRpc(approvalSettings.id);
+  for (const choice of [
+    { provider: "pi", model: "org/model" },
+    { provider: "future", model: "other", options: { enabled: false }, thinkingOptionId: "high" },
+    { provider: "pi" },
+  ]) {
+    const values = approvalSettings.schema.parse({
+      memoryExtractorModel: { model: undefined, thinkingOptionId: undefined, modeId: undefined, options: undefined, ...choice },
+    });
+    const input = write.input.parse({ revision: "1", values });
+    assert.deepEqual(input.values.memoryExtractorModel, choice);
+  }
+});
+
 test("host memory extraction stays automatic for existing settings and cleared choices", async () => {
   await loadPlugin();
   const { approvalSettings } = await import("../shared/approval-settings.ts");
