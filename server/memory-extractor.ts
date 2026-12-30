@@ -23,7 +23,7 @@ const operationSchema = z.discriminatedUnion("action", [
 ]);
 
 const extractionResultSchema = z.object({
-  operations: z.array(operationSchema).max(6),
+  operations: z.array(z.unknown()).max(6),
 });
 
 function parseJsonPayload(text: string): unknown {
@@ -107,6 +107,9 @@ export async function extractTurnMemories(input: {
       "Conversation turn:",
       `User: ${userText.slice(0, 2000)}`,
       assistantText ? `Assistant: ${assistantText.slice(0, 2000)}` : "",
+      "Return at most 6 operations. For add, update and merge, category and nonempty l2 (self-contained detail, up to 32000 characters) are required. Repeat the summary in l2 if it is complete.",
+      "Use one sentence for l0 (required for add, optional for update and merge, up to 200 characters). Optional l1 is limited to 1200 characters. Update, merge and forget require an existing targetId.",
+      "Use at most 10 tags (1-64 characters each) and 12 entities (1-80 characters each). Limit reason to 240 characters.",
       'Return ONLY JSON matching: {"operations":[{"action":"add|update|merge|forget|noop","targetId?":"...","category":"preferences|facts|events|experience|rules","l0":"...","l1?":"...","l2":"...","tags?":["..."],"entities?":["..."],"importance?":1..5,"reason?":"..."}]}. Use {"operations":[{"action":"noop"}]} if nothing durable should be saved.',
     ].filter(Boolean).join("\n\n");
 
@@ -125,16 +128,27 @@ export async function extractTurnMemories(input: {
   try {
     const json = parseJsonPayload(rawResponse);
     const checked = extractionResultSchema.safeParse(json);
-    if (!checked.success) return false;
+    if (!checked.success) {
+      console.warn("Memory extraction skipped: invalid operations array");
+      return false;
+    }
     parsed = checked.data;
   } catch {
+    console.warn("Memory extraction skipped: invalid JSON");
     return false;
   }
 
   if (botExists && !(await botExists())) return false;
 
   let changed = false;
-  for (const op of parsed.operations) {
+  for (const operation of parsed.operations) {
+    const checked = operationSchema.safeParse(operation);
+    if (!checked.success) {
+      const fields = new Set(checked.error.issues.map(issue => issue.path[0] ?? "operation"));
+      console.warn("Memory extraction skipped invalid operation:", [...fields].join(", "));
+      continue;
+    }
+    const op = checked.data;
     if (op.action === "noop") continue;
     try {
       const reason = op.reason ?? "auto-extracted";

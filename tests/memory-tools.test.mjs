@@ -301,6 +301,27 @@ test("memory extractor skips explicit memory and Bot creation tools and processe
   assert.equal(items[0].category, "preferences");
   assert.equal(items[0].l0, "对外客户周报使用英文并隐去内部禅道编号");
 
+  await t.test("memory extraction isolates invalid operations and logs only field names", async (t) => {
+    const warnings = [];
+    t.mock.method(console, "warn", (...args) => warnings.push(args));
+    const extract = (operations) => extractTurnMemories({
+      ...input, botId: "mixed", turnId: "mixed", memoryExtractorModel: null,
+      paseo: mockPaseo([
+        { turnId: "mixed", item: { type: "user_message", text: "I prefer weekly reports." } },
+      ], JSON.stringify({ operations })),
+    });
+    const valid = { action: "add", category: "preferences", l0: "Weekly reports", l2: "Send weekly reports." };
+    const invalid = { action: "add", category: "private-category", l0: "private-text" };
+    assert.equal(await extract([invalid, valid, { ...valid, tags: Array(11).fill("private-tag") }]), true);
+    assert.deepEqual((await memory.listEntries("mixed")).map(item => item.l0), ["Weekly reports"]);
+    const log = JSON.stringify(warnings);
+    for (const field of ["category", "l2", "tags"]) assert.ok(log.includes(field));
+    assert.doesNotMatch(log, /private-|reports/);
+    assert.equal(await extract([invalid]), false);
+    assert.equal(await extract([...Array(6).fill({ action: "noop" }), { ...valid, l0: "Extra", l2: "Extra" }]), false);
+    assert.equal((await memory.listEntries("mixed")).length, 1);
+  });
+
   // Extractor does not overwrite concurrent user edit (revision conflict) and isolates errors per operation
   const userEdited = await memory.upsert("primary", {
     id: items[0].id,
