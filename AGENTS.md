@@ -61,7 +61,7 @@
 - When adding or changing shared components, reuse the existing components in `client/ui.tsx` first. If you need a new primitive, check the [React Native Reusables source](https://github.com/founded-labs/react-native-reusables/tree/main/packages/registry/src/nativewind/components/ui), and copy it to `client/rnr` as needed. Record the upstream commit and source file and retain the MIT license. Adapt it with React Native `style`, the Paseo theme, and `UiMetrics`. Keep the existing dependencies and plugin build workflow.
 - When the host handles dialogs, keyboard avoidance, scrolling, navigation, or notifications, prefer Paseo SDK components and APIs. Preserve the names, calling conventions, and accessibility semantics of shared plugin components.
 - Before changing the UI, compare it with the native sidebar Session, settings controls, or chat in the same Paseo version. Match the host theme colors, font weights, and icon sizes. Use `UiMetrics` from `client/ui.tsx` for text and touch target sizes. On desktop, follow Paseo's font size setting. On native mobile, follow system text scaling.
-- Keep user-facing strings in `client/strings.ts` and maintain both English and Simplified Chinese. Use “Bot” for the English sidebar title and “个人助手” for Chinese. Give controls short labels and accessible names.
+- Keep user-facing strings in `client/strings.ts` and maintain both English and Simplified Chinese. Use “Bots” for the English sidebar title and “个人助手” for Chinese. Give controls short labels and accessible names.
 
 ## Sidebar and chat
 
