@@ -17,6 +17,8 @@ export const avatarPrompt = [
 export const translations = {
   meetingConsole: ["Meeting controls", null, "会议控制台"],
   meetingConfirm: ["Confirm meeting", null, "确认会议"],
+  meetingReading: ["Reading text", null, "正在整理转写"],
+  meetingWriting: ["Writing notes", null, "正在生成纪要"],
   meetingPosted: ["Meeting notes posted in this chat", null, "纪要已发到本会话"],
   meetingReplayHint: ["This replay posts excerpts only. In a real meeting, the Bot writes notes in this chat.", null, "回放仅展示原文摘录。正式会议结束后，Bot 会在本会话生成纪要。"],
   meetingReplayEnd: ["End and view excerpts", null, "结束并查看摘录"],
@@ -96,7 +98,6 @@ export const translations = {
   minutesOfflineHint: ["This Mac records only the default mic, discards the audio after transcription and sends only text to the Bot.", null, "本机仅录制默认麦克风，转写后丢弃音频，只把文字发给 Bot。"],
   minutesListen: ["Listen", null, "旁听"],
   minutesCalled: ["When called", null, "点名"],
-  minutesJoin: ["Participate", null, "参会"],
   minutesDemo: ["Simulation · sample data", null, "模拟回放 · 示例数据"],
   minutesCancelled: ["Cancelled", null, "已取消"],
   minutesChecking: ["Checking audio sources", null, "正在检查音源"],
@@ -122,6 +123,7 @@ export const translations = {
   minutesStorage: ["Temporary file unavailable. Transcript starts at line {{seq}}.", null, "临时文件异常，转写从第 {{seq}} 行起可读。"],
   meetingBack: ["Back", null, "返回"],
   minutesLiveTitle: ["Live transcript", null, "实时原文"],
+  minutesHistoryTitle: ["History", null, "历史"],
   minutesWaiting: ["Waiting for speech…", null, "等待转写…"],
   minutesListenerStarting: ["Bot connecting…", null, "Bot 正在接入…"],
   minutesListenerRecording: ["Bot interrupted · still recording", null, "Bot 监听中断，仍在录音"],
@@ -1495,17 +1497,17 @@ export const messages = defineTranslations({ resources: resources() });
 
 const minutesOutputText = {
   english: {
-    done: "Ended", topics: "Topics", distribution: "Discussion time", verify: "To verify", actions: "Follow-up",
+    done: "Ended", topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "To verify", actions: "Follow-up",
     excerpts: "Verified transcript", empty: "No verified transcript was available.",
     paused: "Recording paused", gap: "The transcript has missing segments.", unknown: "Range unknown",
   },
   simplified: {
-    done: "已结束", topics: "议题", distribution: "讨论时间分布", verify: "待核实", actions: "会后跟进",
+    done: "已结束", topics: "议题", timeline: "讨论脉络", highlights: "会议要点", verify: "待核实", actions: "会后跟进",
     excerpts: "已核验转写", empty: "本场会议没有可核验的转写。", paused: "已暂停，期间未录音",
     gap: "转写存在缺段。", unknown: "范围未知",
   },
   traditional: {
-    done: "已結束", topics: "議題", distribution: "討論時間分布", verify: "待核實", actions: "會後跟進",
+    done: "已結束", topics: "議題", timeline: "討論脈絡", highlights: "會議要點", verify: "待核實", actions: "會後跟進",
     excerpts: "已核驗轉寫", empty: "本場會議沒有可核驗的轉寫。", paused: "已暫停，期間未錄音",
     gap: "轉寫存在缺段。", unknown: "範圍未知",
   },

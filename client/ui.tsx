@@ -387,12 +387,12 @@ export function ReadField({ theme, label, children, column, labelWidth }: {
   </View>;
 }
 
-export function FormCard({ theme, title, icon, headingAction, testID, children }: {
-  theme: Theme; title: string; icon?: string; headingAction?: ReactNode; testID?: string; children: ReactNode;
+export function FormCard({ theme, title, icon, headingAction, testID, children, embedded }: {
+  theme: Theme; title: string; icon?: string; headingAction?: ReactNode; testID?: string; children: ReactNode; embedded?: boolean;
 }) {
   const { narrow, onLayout } = useFieldLayout();
-  return <Card testID={testID} onLayout={onLayout} style={{ borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface0, minWidth: 0, padding: narrow ? 12 : 16, gap: 12 }}>
+  return <Card testID={testID} onLayout={onLayout} style={{ minWidth: 0, padding: narrow ? 12 : 16, gap: 12,
+    ...(!embedded && { borderRadius: 12, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 }) }}>
     <CardHeader style={{ ...wrapRow, justifyContent: "space-between", paddingHorizontal: 0, paddingVertical: 0 }}>
       <View style={{ flexShrink: 1, minWidth: 0 }}><CardTitle {...{ theme, icon }}>{title}</CardTitle></View>
       {headingAction}
@@ -522,6 +522,18 @@ export function Field({ theme, label, placeholder, value, onChangeText, multilin
 
 const DisclosureParent = createContext(false);
 
+export function useReducedMotion() {
+  const reduceMotion = useRef(false);
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    let active = true;
+    void AccessibilityInfo.isReduceMotionEnabled().then((value) => { if (active) reduceMotion.current = value; });
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (value) => { reduceMotion.current = value; });
+    return () => { active = false; subscription.remove(); };
+  }, []);
+  return () => Platform.OS === "web" ? globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches : reduceMotion.current;
+}
+
 export function Disclosure({ theme, title, icon, summary, summaryError, compactSummary, children, narrow = false, testID,
   expanded: controlled, onToggle, buttonRef }: {
   theme: Theme; title: string; icon: string; summary?: string; summaryError?: string; compactSummary?: boolean;
@@ -558,23 +570,15 @@ export function Disclosure({ theme, title, icon, summary, summaryError, compactS
   if (!progress.current) progress.current = new Animated.Value(expanded ? 1 : 0);
   const size = progress.current;
   const [natural, setNatural] = useState(expanded);
-  const reduceMotion = useRef(false);
-  useEffect(() => {
-    if (Platform.OS === "web") return;
-    let active = true;
-    void AccessibilityInfo.isReduceMotionEnabled().then((value) => { if (active) reduceMotion.current = value; });
-    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (value) => { reduceMotion.current = value; });
-    return () => { active = false; subscription.remove(); };
-  }, []);
+  const reducedMotion = useReducedMotion();
   useLayoutEffect(() => {
     if ((!expanded && !mounted) || (expanded && natural)) return;
     if (expanded && !height) { setMounted(true); return; }
-    const reduce = Platform.OS === "web" ? globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches : reduceMotion.current;
     const finish = () => {
       setNatural(expanded);
       if (!expanded) { setMounted(false); setHeight(0); }
     };
-    if (reduce || !height) { size.setValue(expanded ? 1 : 0); finish(); return; }
+    if (reducedMotion() || !height) { size.setValue(expanded ? 1 : 0); finish(); return; }
     setNatural(false);
     const animation = Animated.timing(size, { toValue: expanded ? 1 : 0, duration: 180,
       easing: Easing.out(Easing.cubic), useNativeDriver: false });
