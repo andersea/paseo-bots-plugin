@@ -4,7 +4,7 @@ import { clearInterval, setInterval, clearTimeout, setTimeout } from "node:timer
 import { hostname } from "node:os";
 import { defaultMinutesLanguage, type MinutesLanguage } from "../shared/minutes-language.ts";
 import { createSerialQueue } from "./serial-queue.ts";
-import { meetingIssue, type MeetingAction, type MeetingNotes, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings.ts";
+import { meetingIssue, pendingMeetingRecap, type MeetingAction, type MeetingNotes, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings.ts";
 
 export type MeetingOwner = { agentId: string; botId: string; name: string; turnId?: string };
 export type TranscriptLine = { source?: "mic" | "system"; line: number; text: string; offsetMs: number; original?: string; native?: string };
@@ -173,10 +173,18 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   function current(owner: MeetingOwner) {
     if (active && !active.revoked && owned(owner, active.view.id) === active) return active.view.id;
+    let recap: string | undefined;
     for (const [id, run] of runs) {
-      if (owned(owner, id) === run && !run.revoked && run.expires >= Date.now() &&
-          (run.view.state === "draft" || run.view.state === "processing")) return id;
+      if (owned(owner, id) !== run || run.revoked || run.expired || run.expires < Date.now()) continue;
+      if (run.view.state === "draft" || run.view.state === "processing") return id;
+      if (run.view.state === "done" && pendingMeetingRecap(visible(run))) recap = id;
     }
+    return recap;
+  }
+
+  function replayPublished(owner: MeetingOwner, id: string) {
+    const run = owned(owner, id);
+    if (driver.simulated && driver.local && run?.view.state === "done") run.view.published = true;
   }
 
   function status(owner: MeetingOwner, id: string) {
@@ -851,5 +859,5 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (active?.segment) throw new Error("Meeting stop unconfirmed. Check the recording host.");
   }
 
-  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, current, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
+  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, current, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, replayPublished, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
 }

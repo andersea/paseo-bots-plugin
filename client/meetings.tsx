@@ -5,7 +5,7 @@ import { useRpc, useSubscription, useTranslation, type PluginClientContext, type
 import * as HostUI from "@getpaseo/plugin/client/ui";
 import { luminance } from "./colors";
 import { clock, meetingDocument } from "./meeting-document";
-import { meetingEnvironment, meetingMode, meetingRpc, meetingConsole, transcriptChanges, type MeetingAction, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings";
+import { meetingEnvironment, meetingMode, meetingRpc, meetingConsole, pendingMeetingRecap, transcriptChanges, type MeetingAction, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings";
 import { Text } from "./rnr/text";
 import { Select, SelectField } from "./rnr/select";
 import { MinutesLanguageFields } from "./minutes-language";
@@ -281,17 +281,20 @@ function MeetingPill({ cache, openPopover, ...props }: MeetingProps & PillProps 
   const { t } = useTranslation(messages);
   const { monoFontFamily } = useUiMetrics();
   const meeting = useMeeting(props).query.data;
-  if (!ComposerPill || !meeting || meeting.state === "cancelled" || meeting.state === "done") return null;
+  if (!ComposerPill || !meeting || meeting.state === "cancelled" || (meeting.state === "done" && !pendingMeetingRecap(meeting))) return null;
   const { state } = meeting;
   const title = meeting.title || t("meetingConsole");
   const label = state === "draft" ? t("meetingConfirm") : state === "checking" ? t("minutesChecking")
+    : state === "done" ? t(meeting.listener === "interrupted" ? "minutesResumeNotes" : meeting.listener === "finished" ? "meetingWriting" : "meetingReading")
     : state === "stopping" ? t("minutesStopping") : state === "processing" ? t("minutesProcessing")
     : state === "stopFailed" ? t("minutesStopFailed") : state === "interrupted" ? t("minutesInterrupted")
     : shortClock(meeting.elapsedMs) + "  " + title;
   const content = state === "active" || state === "paused"
     ? <><Text testID="meeting-pill-time" style={{ fontFamily: Platform.OS === "web" ? `Menlo, ${monoFontFamily}` : monoFontFamily, fontVariant: ["tabular-nums"] }}>{shortClock(meeting.elapsedMs)}</Text>{"  "}{title}</>
     : label;
-  return <ComposerPill icon={state === "active" ? RecordingIcon : state === "paused" ? "Pause" : "AudioLines"} label={content}
+  const icon = state === "active" ? RecordingIcon : state === "paused" ? "Pause"
+    : state === "done" ? meeting.listener === "interrupted" ? "CircleAlert" : "Clock" : "AudioLines";
+  return <ComposerPill icon={icon} label={content}
     title={t("meetingConsole") + " · " + (state === "paused" ? t("minutesPaused") + " · " : state === "active" ? t("minutesRecording") + " · " : "") + label}
     onPress={() => openPopover(panel => <QueryClientProvider client={cache}>
       <MeetingPanel {...panel} id={props.id} />
@@ -333,7 +336,7 @@ function useMeeting({ agentId, host, id }: MeetingProps) {
       const value = state.data;
       if (!value || value.state === "cancelled") return false;
       if (value.published) return value.transcriptAvailable ? 15000 : false;
-      if (value.state === "done" && ((value.listener === "interrupted" && !value.canReconnect) || !value.recap?.hasText)) return false;
+      if (value.state === "done" && !pendingMeetingRecap(value)) return false;
       return 1000;
     },
   });

@@ -17,6 +17,8 @@ export const avatarPrompt = [
 export const translations = {
   meetingConsole: ["Meeting controls", null, "会议控制台"],
   meetingConfirm: ["Confirm meeting", null, "确认会议"],
+  meetingReading: ["Reading text", null, "正在整理转写"],
+  meetingWriting: ["Writing notes", null, "正在生成纪要"],
   meetingPosted: ["Meeting notes posted in this chat", null, "纪要已发到本会话"],
   meetingReplayHint: ["This replay posts excerpts only. In a real meeting, the Bot writes notes in this chat.", null, "回放仅展示原文摘录。正式会议结束后，Bot 会在本会话生成纪要。"],
   meetingReplayEnd: ["End and view excerpts", null, "结束并查看摘录"],

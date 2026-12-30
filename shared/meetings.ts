@@ -81,3 +81,8 @@ export const meetingRpc = defineRpc({
 export type MeetingAction = z.infer<typeof meetingAction>;
 export type MeetingSnapshot = z.infer<typeof meetingSnapshot>;
 export type MeetingRecap = z.infer<typeof meetingRecap>;
+
+export function pendingMeetingRecap(meeting: MeetingSnapshot) {
+  return meeting.state === "done" && !!meeting.recap?.hasText && !meeting.published &&
+    (meeting.listener !== "interrupted" || !!meeting.canReconnect);
+}

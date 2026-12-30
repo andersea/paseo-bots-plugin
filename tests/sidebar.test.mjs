@@ -1744,15 +1744,23 @@ test("the composer shows a single owner meeting with elapsed time visible before
     const { registerMeetingConsole } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
     let Entry;
     registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; } }, client);
-    function render(state) {
+    function render(state, extra = {}) {
       client.setQueryData(["minutes", "agent", "demo", "host"], {
-        title: "Quarterly inventory and purchasing review", state, elapsedMs: 3732000,
+        title: "Quarterly inventory and purchasing review", state, elapsedMs: 3732000, ...extra,
       });
       return renderToStaticMarkup(createElement(Entry, { theme, layout: layouts, agentId: "agent", host: { id: "host" } }));
     }
     for (const state of ["active", "paused"]) {
       assert.match(render(state), /<span data-testid="meeting-pill-time">01:02:12<\/span> .*Quarterly/);
     }
+    const recap = { hasText: true };
+    assert.match(render("done", { recap, listener: "starting" }), /meetingReading/);
+    assert.match(render("done", { recap, listener: "listening" }), /meetingReading/);
+    assert.match(render("done", { recap, listener: "finished" }), /meetingWriting/);
+    assert.match(render("done", { recap, listener: "interrupted", canReconnect: true }), /minutesResumeNotes/);
+    assert.equal(render("done", { recap, listener: "interrupted", canReconnect: false }), "");
+    assert.equal(render("done", { recap, listener: "finished", published: true }), "");
+    assert.equal(render("done", { recap: { hasText: false } }), "");
     assert.equal(render("done"), "");
     assert.equal(render("cancelled"), "");
   } finally {

@@ -230,9 +230,12 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
             topics: [{ heading: zh ? "回放原文摘录" : "Playback excerpts",
               items: rows.map(({ seq, text }) => ({ seq, text: text.slice(0, 1200), label: zh ? "原文" : "Transcript" })) }],
           };
-          if (rows.length) await publishOnce(paseo, agentId, { type: "plugin", id: recapId, kind: meetingRecapKind,
-            version: 1, data: { ...meeting.recap, replay: true, notes, times: rows.map(row => row.elapsedMs),
-              replaySources: rows.map(row => row.source ?? null) } });
+          if (rows.length) {
+            await publishOnce(paseo, agentId, { type: "plugin", id: recapId, kind: meetingRecapKind,
+              version: 1, data: { ...meeting.recap, replay: true, notes, times: rows.map(row => row.elapsedMs),
+                replaySources: rows.map(row => row.source ?? null) } });
+            meetings.replayPublished(owner, id);
+          }
         }
       }
       meeting.published = published.has(recapId);

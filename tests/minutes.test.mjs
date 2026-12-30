@@ -388,8 +388,10 @@ test("a local replay posts one timestamped recap in the owning chat without laun
   unavailable = false;
   const { meeting: stopped } = await act(undefined);
   assert.equal(stopped.published, false);
+  assert.equal(meetings.current(alice), draft.id);
   const retry = { action: "end", version: stopped.version };
   assert.equal((await act(retry)).meeting.published, true);
+  assert.equal(meetings.current(alice), undefined);
   await act(retry);
   const notes = cards.filter(c => c.item.kind === "bot-minutes-recap");
   assert.equal(notes.length, 1);
@@ -923,6 +925,7 @@ test("unread tail expires without another Agent message", async t => {
   await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(await pull(0), null);
   assert.equal(sessions.status(alice, id).listener, "interrupted");
+  assert.equal(sessions.current(alice), undefined);
   assert.equal(sends.length, 1);
 });
 
@@ -1319,6 +1322,43 @@ test("processed audio binds to its own WAV, keeps timestamps and respects later 
 function localLine(line, text) {
   return { line, text, source: "mic", offsetMs: line * 1000, native: JSON.stringify({ text, source: "mic" }) };
 }
+
+test("the meeting console follows a pending recap through rereads and retries until publication", async t => {
+  const { tail, sessions, owner, id, act, pull, publish, sends } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "周五确认"));
+  await act("end");
+  await settle();
+  assert.equal(sessions.current(owner), id);
+  assert.equal(sessions.current(bob), undefined);
+  assert.equal((await pull()).originalComplete, true);
+  assert.equal(sessions.current(owner), id);
+  sessions.turnEnded(owner.agentId, owner.turnId, false);
+  assert.equal(sessions.current(owner), id);
+  assert.equal(sends.length, 1);
+  await act("reconnect");
+  owner.turnId = "retry";
+  assert.equal((await pull()).originalComplete, true);
+  assert.equal(sessions.current(owner), id);
+  const notes = { title: "评审", topics: [{ heading: "安排", items: [{ seq: 1, label: "日期", text: "周五" }] }] };
+  assert.ok(!(await publish(notes)).isError);
+  assert.equal(sessions.current(owner), undefined);
+});
+
+test("an empty meeting needs no recap", async t => {
+  const { sessions, owner, act, sends } = await listenerFixture(t, { local: true });
+  await act("end");
+  assert.equal(sessions.current(owner), undefined);
+  assert.equal(sends.length, 0);
+});
+
+test("a new meeting takes priority over pending notes", async t => {
+  const { tail, sessions, owner, act, id } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "周五确认"));
+  await act("end");
+  assert.equal(sessions.current(owner), id);
+  const next = sessions.propose(owner);
+  assert.equal(sessions.current(owner), next.id);
+});
 
 test("local called mode stays idle, reads only on a bound mention and wakes again for the complete recap", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
