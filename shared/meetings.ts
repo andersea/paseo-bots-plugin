@@ -35,6 +35,7 @@ export const meetingNotes = z.strictObject({
 });
 export type MeetingNotes = z.infer<typeof meetingNotes>;
 export const meetingRecap = z.object({
+  replay: z.boolean().optional(), replaySources: z.array(source.unwrap().nullable()).optional(),
   fallback: z.boolean().optional(), titleSyncFailed: z.boolean().optional(),
   overviewMs: version.optional(), topicStarts: z.array(version).optional(),
   notes: meetingNotes.optional(), times: z.array(version).optional(),
@@ -55,6 +56,11 @@ export const meetingSnapshot = z.object({
 export const meetingCard = z.object({ id: z.uuid() });
 export const meetingCardKind = "bot-minutes-meeting";
 export const meetingRecapKind = "bot-minutes-recap";
+export const meetingConsole = defineSubscription({
+  name: "bot-meeting-console",
+  input: z.object({ agentId: z.string().min(1) }),
+  event: z.object({ id: z.uuid().optional() }),
+});
 export const transcriptChanges = defineSubscription({
   name: "bot-meeting-transcript-changes",
   input: meetingCard.extend({ agentId: z.string().min(1) }),

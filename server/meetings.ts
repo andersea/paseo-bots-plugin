@@ -171,6 +171,14 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     return visible(run);
   }
 
+  function current(owner: MeetingOwner) {
+    if (active && !active.revoked && owned(owner, active.view.id) === active) return active.view.id;
+    for (const [id, run] of runs) {
+      if (owned(owner, id) === run && !run.revoked && run.expires >= Date.now() &&
+          (run.view.state === "draft" || run.view.state === "processing")) return id;
+    }
+  }
+
   function status(owner: MeetingOwner, id: string) {
     const run = owned(owner, id);
     return run && (run === active || (!run.revoked && run.expires >= Date.now())) ? visible(run) : undefined;
@@ -851,5 +859,5 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (active?.segment) throw new Error("Meeting stop unconfirmed. Check the recording host.");
   }
 
-  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
+  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, current, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
 }

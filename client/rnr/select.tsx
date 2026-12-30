@@ -50,7 +50,7 @@ export type SelectProps<Value extends string> = {
   theme: Theme; label: string; value: Value; choices: readonly { value: Value; label: string }[];
   onChange(value: Value): void; disabled?: boolean; expanded: boolean; onToggle(): void; onClose(): void;
   controlRef?: Ref<View>; descriptionId?: string; error?: string; fillHeight?: boolean;
-  displayValue?: string; placeholder?: string; minPopupWidth?: number;
+  displayValue?: string; placeholder?: string; minPopupWidth?: number; compact?: boolean;
 };
 
 type MultiSelectProps<Value extends string> = Omit<SelectProps<Value>, "value" | "onChange"> & {
@@ -95,7 +95,11 @@ export function Select<Value extends string>(props: (SelectProps<Value> & { mult
       aria-haspopup={web && options.length ? "listbox" : undefined} aria-controls={web && visible ? popupId : undefined}
       accessibilityState={{ expanded: visible, disabled: inactive }} disabled={inactive} onPress={onToggle}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-      style={{ ...frame, flexGrow: fillHeight ? 1 : undefined, opacity: inactive ? 0.55 : 1 }}>
+      style={{ ...frame, ...(props.compact && {
+        minHeight: target, paddingVertical: 5, paddingHorizontal: 10,
+        backgroundColor: theme.colors.surface2,
+        borderColor: focused || visible || error ? frame.borderColor : theme.colors.border,
+      }), flexGrow: fillHeight ? 1 : undefined, opacity: inactive ? 0.55 : 1 }}>
       {props.multiple && value.length > 0 ? <SelectValue>
         <View aria-hidden pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, opacity: 0 }}
           onLayout={({ nativeEvent }) => setOverflow(nativeEvent.layout.height > text.lineHeight + 1)}>

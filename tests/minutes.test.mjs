@@ -359,7 +359,49 @@ test("verified final lines are included without waking another analysis batch", 
   await meetings.dispose();
 });
 
-test("bot_connect only proposes for its own ordinary chat and capture waits for the card RPC", async (t) => {
+test("a local replay posts one timestamped recap in the owning chat without launching an Agent", async t => {
+  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
+  const meetings = createMeetings({ local: true, simulated: true, start: async () => ({
+    read: async () => [], stop: async () => true,
+    readFinal: async () => [{ line: 1, offsetMs: 1400, source: "mic", text: "周五再确认" }],
+  }) });
+  t.after(() => meetings.dispose());
+  const handlers = new Map();
+  const cards = [];
+  let unavailable = true;
+  const paseo = { agents: { ref: agentId => ({
+    timeline: { append: async item => {
+      if (item.kind === "bot-minutes-recap" && unavailable) throw Error("timeline unavailable");
+      cards.push({ agentId, item });
+    } },
+    send: () => assert.fail("replay must not send any speech to an Agent"),
+  }) } };
+  registerMeetingAgent({ handle: ({ name }, fn) => handlers.set(name, fn) }, meetings,
+    Promise.resolve({}), async (_, id) => id === alice.agentId ? alice : bob, true);
+  const rpc = handlers.get("bot-minutes-meeting");
+  const { meeting: draft } = await rpc({ agentId: alice.agentId, replayDraft: true }, { paseo });
+  const act = (control, owner = alice) => rpc({ agentId: owner.agentId, id: draft.id, control, locale: "zh" }, { paseo });
+  const { meeting } = await act({ action: "start", environment: "offline", mode: "listen", version: 0 });
+  const end = { action: "end", version: meeting.version };
+  assert.deepEqual(await act(end, bob), {});
+  await assert.rejects(act(end), /timeline unavailable/);
+  unavailable = false;
+  const { meeting: stopped } = await act(undefined);
+  assert.equal(stopped.published, false);
+  const retry = { action: "end", version: stopped.version };
+  assert.equal((await act(retry)).meeting.published, true);
+  await act(retry);
+  const notes = cards.filter(c => c.item.kind === "bot-minutes-recap");
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].agentId, alice.agentId);
+  assert.equal(notes[0].item.data.notes.topics[0].items[0].text, "周五再确认");
+  assert.deepEqual(notes[0].item.data.times, [1400]);
+  assert.equal(notes[0].item.data.replay, true);
+  assert.deepEqual(notes[0].item.data.replaySources, ["mic"]);
+  assert.match(notes[0].item.data.notes.title, /示例/);
+});
+
+test("meeting controls are scoped to the owning chat and capture waits for explicit confirmation", async (t) => {
   const { registerConnectAgent } = await import("../server/connect-agent.ts");
   const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
   const { randomUUID } = await import("node:crypto");
@@ -398,6 +440,21 @@ test("bot_connect only proposes for its own ordinary chat and capture waits for 
   assert.equal(cards.length, 1);
   assert.equal(cards[0].id, alice.agentId);
   const { id } = cards[0].item.data;
+  const watch = handlers.get("bot-meeting-console");
+  const abort = new AbortController();
+  const notices = [];
+  const listen = agentId => watch({ agentId }, { paseo, signal: abort.signal,
+    push: async event => { notices.push([agentId, event.id]); } });
+  const watching = [listen(alice.agentId), listen(bob.agentId)];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notices.filter(([, value]) => value), [[alice.agentId, id]]);
+  await agent.propose(paseo, alice.agentId);
+  assert.deepEqual(notices.at(-1), [alice.agentId, id]);
+  abort.abort();
+  await Promise.all(watching);
+  const delivered = notices.length;
+  await agent.propose(paseo, alice.agentId);
+  assert.equal(notices.length, delivered);
   const rpc = handlers.get("bot-minutes-meeting");
   assert.deepEqual(await rpc({ id, agentId: bob.agentId }, { paseo }), {});
   const { meeting } = await rpc({ id, agentId: alice.agentId }, { paseo });

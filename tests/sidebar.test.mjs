@@ -1617,6 +1617,21 @@ test("custom profile shows the host library, chosen artwork and individual color
   client.clear();
 });
 
+test("replay excerpts lead with aligned timecodes and preserve ordinary recap labels", () => {
+  const { MeetingRecapCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
+  const items = [{ label: "我方", text: "检查进度", seq: 1 }, { label: "对方", text: "周五确认", seq: 2 }];
+  const notes = { title: "Review", topics: [{ heading: "Discussion", items }] };
+  const render = replay => {
+    const data = { replay, replaySources: ["mic", "system"], notes, output: "original", elapsedMs: 3700000, pauses: [], times: [20000, 3601000] };
+    const html = renderToStaticMarkup(createElement(MeetingRecapCard, { theme, layout: layouts, item: { data } }));
+    if (replay) assert.match(html, /aria-label="meetingMic".*检查进度.*aria-label="meetingSystem".*周五确认/);
+    return html.replace(/<[^>]+>/g, "");
+  };
+  assert.match(render(true), /00:00:20检查进度01:00:01周五确认/);
+  assert.doesNotMatch(render(true), /我方|对方/);
+  assert.match(render(false), /我方.*检查进度.*对方.*周五确认/);
+});
+
 test("Minutes without HtmlFrame retains overview, checks, owners and evidence times", () => {
   const { MeetingRecapCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const notes = { title: "Review", overview: { headline: "Start small", summary: "Test with one team.", seq: 1 },
@@ -1710,20 +1725,79 @@ test("event editor and chat show the same choices and connection actions are ind
   }
 });
 
+test("the composer shows a single owner meeting with elapsed time visible before a long title", () => {
+  const ui = stubs["@getpaseo/plugin/client/ui"];
+  const sdk = stubs["@getpaseo/plugin/client"];
+  const subscribe = sdk.useSubscription;
+  const client = new QueryClient();
+  try {
+    ui.ComposerPill = ({ label }) => createElement("button", {}, label);
+    sdk.useSubscription = (_, { agentId }, listener) => {
+      assert.equal(agentId, "agent");
+      const sent = require("react").useRef(false);
+      if (!sent.current) {
+        sent.current = true;
+        listener({ id: "demo" });
+      }
+      return { status: "live" };
+    };
+    const { registerMeetingConsole } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
+    let Entry;
+    registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; } }, client);
+    function render(state) {
+      client.setQueryData(["minutes", "agent", "demo", "host"], {
+        title: "Quarterly inventory and purchasing review", state, elapsedMs: 3732000,
+      });
+      return renderToStaticMarkup(createElement(Entry, { theme, layout: layouts, agentId: "agent", host: { id: "host" } }));
+    }
+    for (const state of ["active", "paused"]) {
+      assert.match(render(state), /<span data-testid="meeting-pill-time">01:02:12<\/span> .*Quarterly/);
+    }
+    assert.equal(render("done"), "");
+    assert.equal(render("cancelled"), "");
+  } finally {
+    client.clear();
+    sdk.useSubscription = subscribe;
+    delete ui.ComposerPill;
+  }
+});
+
 test("meeting progress follows source checks, speech, stopping and recap generation", () => {
   const { MeetingCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const client = new QueryClient();
-  const render = (state, backlog = 0, gaps = [], extra = {}) => {
+  const render = (state, backlog = 0, gaps = [], extra = {}, consoleEnabled = false) => {
     client.setQueryData(["minutes", "agent", "demo", "host"], {
       state, connected: true, local: true, name: "Bot", environment: "offline", mode: "called", elapsedMs: 1000,
       language: { output: "original" }, audio: { mic: "speaking", backlog }, gap: !!gaps.length, gaps, ...extra,
     });
     return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MeetingCard,
-      { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
+      { consoleEnabled, theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
   };
+  for (const state of ["draft", "active", "paused", "checking", "stopping"]) {
+    assert.equal(render(state, 0, [], {}, true), "");
+  }
+  assert.match(render("done", 0, [], {
+    listener: "finished", recap: { hasText: true, output: "original", pauses: [], elapsedMs: 5000 },
+  }, true), /minutesTailRead/);
+  client.setQueryData(["meeting-latest", "agent", "demo"], { text: "预算调整", source: "system", elapsedMs: 9000 });
+  const compact = render("active", 0, [], { id: "demo" }).replace(/<[^>]+>/g, "");
+  assert.match(compact, /预算调整/);
+  assert.doesNotMatch(compact, /meetingOtherSide|00:09/);
+  const devices = (mic, system) => render("active", 0, [], {
+    host: "Studio Mac", device: "USB Mic", environment: system ? "online" : "offline",
+    audio: { mic, system, output: "Desk speakers", backlog: 0 },
+  });
+  const online = devices("speaking", "quiet");
+  assert.match(online, /USB Mic.*Desk speakers/);
+  const visible = online.replace(/<[^>]+>/g, "");
+  assert.match(visible, /minutesRecording.*00:01.*minutesCalled.*USB Mic.*minutesLiveTitle.*meetingExpand.*minutesEnd.*minutesPause/);
+  assert.doesNotMatch(visible, /minutesMode|00:00:01/);
+  assert.doesNotMatch(online, /Studio Mac|meetingSpeaking|meetingQuiet/);
+  assert.doesNotMatch(devices("quiet"), /Desk speakers/);
+  assert.match(devices("quiet", "recovering"), /meetingRecovering/);
   assert.match(render("checking"), /aria-label="minutesChecking"/);
-  assert.match(render("active", 240), /aria-label="meetingRecognizing"/);
-  for (const markup of [render("paused", 240), render("active"), render("active", 12000)]) {
+
+  for (const markup of [render("paused", 240), render("active", 240), render("active"), render("active", 12000)]) {
     assert.doesNotMatch(markup, /meetingRecognizing/);
   }
   assert.match(render("stopping"), /aria-label="minutesStopCheck"/);
@@ -1743,11 +1817,11 @@ test("meeting progress follows source checks, speech, stopping and recap generat
   client.clear();
 });
 
-test("live and final transcript rows distinguish both sides without editing controls", () => {
+test("live and final transcript rows pair time and speech with accessible audio icons", () => {
   const { Transcript } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const client = new QueryClient();
   for (const state of ["active", "done"]) {
-    const meeting = { local: true, state, connected: true, transcriptAvailable: true };
+    const meeting = { local: true, state, connected: true, transcriptAvailable: true, audio: { backlog: 200 } };
     const lines = [
       { seq: 1, source: "system", elapsedMs: 10, text: "什么时候上线" },
       { seq: 2, source: "mic", elapsedMs: 1100, text: "周五" },
@@ -1756,9 +1830,13 @@ test("live and final transcript rows distinguish both sides without editing cont
       meeting, transcript: { lines, partial: { text: "还要测试", source: "mic", elapsedMs: 2000 } },
     });
     const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript,
-      { theme, meeting, agentId: "agent", id: "demo", close() {} })));
-    assert.match(html, /meetingOtherSide.*什么时候上线.*meetingMySide.*周五/);
-    assert.doesNotMatch(html, /meetingMic|meetingSystem|meetingCorrection/);
+      { theme, meeting, agentId: "agent", id: "demo", inline: state === "active", close() {} })));
+    const visible = html.replace(/<[^>]+>/g, "");
+    assert.match(visible, /00:00.*什么时候上线.*00:01.*周五/);
+    assert.doesNotMatch(html, /meetingOtherSide|meetingMySide|meetingRecognizing/);
+    assert.equal(visible.includes("meetingBack"), state === "active");
+    assert.match(html, /aria-label="meetingSystem".*什么时候上线.*aria-label="meetingMic".*周五/);
+    assert.doesNotMatch(html, /meetingCorrection/);
     assert.equal(html.includes("还要测试"), state === "active");
   }
   client.clear();
