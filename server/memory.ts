@@ -404,6 +404,15 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       };
     }),
 
+    extractionContext: (botId: string, query: string) => queueFor(botId)(async () => {
+      const entries = await readEntries(botId);
+      const cache = await ensureCache(botId, entries);
+      return scoreSearch(entries, cache, { query }).slice(0, 5).map(
+        ({ entry: { id, category, l0, l1, l2, tags, revision } }) =>
+          ({ targetId: id, category, l0, l1, l2: l2.length <= 2000 ? l2 : undefined, tags, revision }),
+      );
+    }),
+
     search: (botId: string, input: z.infer<typeof memSearchInput>) => queueFor(botId)(async () => {
       const entries = await readEntries(botId);
       const cache = await ensureCache(botId, entries);
