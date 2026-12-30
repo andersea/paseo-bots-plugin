@@ -4,7 +4,7 @@ import { QueryClientProvider, type QueryClient, useMutation, useQuery, useQueryC
 import { useRpc, useSubscription, useTranslation, type PluginClientContext, type PluginHostProps, type PluginPopoverProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as HostUI from "@getpaseo/plugin/client/ui";
 import { luminance } from "./colors";
-import { clock, meetingDocument } from "./meeting-document";
+import { clock, meetingDocument, recapContent } from "./meeting-document";
 import { meetingEnvironment, meetingMode, meetingRpc, meetingConsole, pendingMeetingRecap, transcriptChanges, type MeetingAction, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings";
 import { Text } from "./rnr/text";
 import { Select, SelectField } from "./rnr/select";
@@ -185,6 +185,8 @@ function WebRecap({ html }: { html: string }) {
     const host = element.current!;
     const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
     root.innerHTML = html;
+    // Keep the compact chat's gesture handler from capturing taps on the timeline.
+    root.querySelector(".markers")?.addEventListener("pointerdown", event => event.stopPropagation());
   }, [html]);
   return <div data-meeting-document="" ref={element} />;
 }
@@ -204,8 +206,7 @@ function RecapContent({ theme, data, listener, reconnect, embedded }: {
   const html = notes && !replay && (inline || HtmlFrame) && !failed
     ? meetingDocument(notes, data, fontSize, theme.colors, copy, luminance(theme.colors.surface0) < 0.5, inline)
     : undefined;
-  const times = data.times?.map(clock) ?? [];
-  let index = 0;
+  const text = notes && !replay && !html ? recapContent(notes, data) : undefined;
   return <FormCard embedded={embedded} theme={theme} icon="CircleCheck" title={notes?.title ?? copy.excerpts} testID="minutes-recap"
     headingAction={<Muted theme={theme}>{copy.done} · {clock(data.elapsedMs)}</Muted>}>
     {data.availableFrom && <Muted theme={theme}>{t("minutesStorage", { seq: data.availableFrom })}</Muted>}
@@ -217,22 +218,28 @@ function RecapContent({ theme, data, listener, reconnect, embedded }: {
     {replay ? <View style={{ gap: 10 }}>
       {replay.items.map((item, i) => <TranscriptLine key={item.seq} theme={theme} hours={data.elapsedMs >= 3600000}
         line={{ text: item.text, elapsedMs: offsets[i], source: data.replaySources?.[i] }} />)}
-    </View> : notes ? html && inline ? <WebRecap html={html} /> : html && HtmlFrame ?
+    </View> : html && inline ? <WebRecap html={html} /> : html && HtmlFrame ?
       <HtmlFrame html={html}
         autoHeight={{ max: 100_000 }} csp={{ resourceDomains: [], connectDomains: [] }}
         onError={() => setFailed(true)} /> :
-      <>
+      notes && text ? <>
         {notes.overview && <View style={{ gap: 6 }}>
           <ModalText theme={theme} strong wrap>{notes.overview.headline}</ModalText>
           <ModalText theme={theme} wrap>{notes.overview.summary} {data.overviewMs !== undefined && clock(data.overviewMs)}</ModalText>
         </View>}
-        {notes.topics.map((topic, i) => <View key={i} style={{ gap: 6 }}>
+        {text.topics.map((topic, i) => <View key={i} style={{ gap: 6 }}>
+          {topic.section && <ModalText theme={theme} strong wrap>{topic.section}</ModalText>}
           <ModalText theme={theme} strong wrap>{topic.heading}</ModalText>
-          {topic.items.map((item, j) => <ModalText theme={theme} key={j} wrap>
-            {item.kind === "verify" ? copy.verify + " · " : item.kind === "action" ? copy.actions + " · " : ""}
-            {item.label} · {item.text} {times[index++]}
+          {[...topic.points, ...topic.asides].map((item, j) => <ModalText theme={theme} key={j} wrap>
+            {item.kind === "verify" ? copy.verify + " · " : ""}{item.label} · {item.text} {item.ms !== undefined && clock(item.ms)}
           </ModalText>)}
         </View>)}
+        {!!text.actions.length && <View style={{ gap: 6 }}>
+          <ModalText theme={theme} strong wrap>{copy.actions}</ModalText>
+          {text.actions.map((action, i) => <ModalText theme={theme} key={i} wrap>
+            {action.label} · {action.text} {action.ms !== undefined && clock(action.ms)}
+          </ModalText>)}
+        </View>}
       </> :
       data.hasText === false ? <Muted theme={theme}>{copy.empty}</Muted> :
       listener === "interrupted" ? <View style={wrapRow}>

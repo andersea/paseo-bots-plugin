@@ -1005,9 +1005,9 @@ test("a published overview binds chapter starts and highlights to original trans
   await act("end");
   await pull(page.nextSeq);
   await pull(0, { phase: "original" });
-  const notes = { title: "Review", overview: { headline: "Pilot agreed", summary: "Confirm the dates.", seq: 2 },
+  const notes = { title: "Review", overview: { headline: "Pilot agreed", summary: "Confirm the dates.", seq: 2, illustration: "document" },
     topics: [
-      { heading: "Scope", startSeq: 1, items: [{ label: "Plan", text: "Review", seq: 1 }] },
+      { heading: "Scope", marker: "Intro", layout: "timeline", startSeq: 1, items: [{ label: "Plan", text: "Review", seq: 1 }] },
       { heading: "Pilot", startSeq: 2, items: [{ label: "Decision", text: "Run a pilot", seq: 2 },
         { kind: "action", label: "Team", text: "Confirm dates", seq: 3 }] },
     ] };
@@ -1018,40 +1018,50 @@ test("a published overview binds chapter starts and highlights to original trans
   assert.deepEqual(data.times, [0, 30000, 60000]);
   assert.deepEqual(data.topicStarts, [0, 30000]);
   assert.equal(data.overviewMs, 30000);
+  assert.equal(data.notes.overview.illustration, "document");
+  assert.equal(data.notes.topics[0].layout, "timeline");
   assert.equal(data.notes.topics[1].items[1].kind, "action");
 });
 
-test("overview duration bands use verified intervals and keep grouped evidence in order", async () => {
+test("a recap follows evidence time independently of the report order and the recording pauses", async () => {
   const { meetingDocument } = await import("../client/meeting-document.ts");
-  const notes = { title: "Review", overview: { headline: "Decide <today>", summary: "A & B", seq: 1 },
+  const notes = { title: "Review", overview: { headline: "Decide <today>", summary: "A & B", seq: 3 },
     topics: [
-      { heading: "Terms", startSeq: 1, items: [{ label: "Decision", text: "Renew", seq: 1 },
-        { kind: "action", label: "<img>", text: "Follow up", seq: 2 }] },
-      { heading: "Timing", startSeq: 3, items: [{ label: "Plan", text: "Start soon", seq: 3 },
-        { kind: "verify", label: "Date", text: "<script>check</script>", seq: 4 }] },
+      { heading: "Start with a pilot", marker: "Pilot", section: "Review <points>", items: [
+        { label: "Scope", text: "Start small", seq: 3 },
+        { kind: "aside", label: "Limit", text: "One site", seq: 4 },
+        { kind: "action", label: "<img>", text: "Follow up", seq: 5 }] },
+      { heading: "Terms", marker: "Terms & fees", layout: "paragraph", items: [
+        { label: "Price", text: "Use the current rate", seq: 1 },
+        { kind: "verify", label: "Date", text: "<script>check</script>", seq: 2 }] },
     ] };
-  const render = (patch, content = notes) => meetingDocument(content, { elapsedMs: 90000, topicStarts: [0, 30000], overviewMs: 0,
-    times: [0, 10000, 30000, 45000], pauses: [], ...patch }, 14,
-    { foreground: "#111", foregroundMuted: "#555", border: "#ccc", surface1: "#eee" },
-    { topics: "Topics", distribution: "Discussion time", verify: "Verify", actions: "Follow-up" }, false);
+  const render = (patch, content = notes) => meetingDocument(content, { elapsedMs: 90000, overviewMs: 30000,
+    times: [30000, 45000, 48000, 10000, 20000], pauses: [{ from: 21000, to: 25000 }], ...patch }, 14,
+    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
   const html = render({});
   assert.match(html, /Decide &lt;today&gt;/);
-  assert.match(html, /Discussion time/);
-  assert.match(html, /flex:30000.*flex:60000/s);
-  assert.match(html, /00:30–01:30/);
-  assert.match(html, /Verify.*&lt;script&gt;check.*00:45.*Follow-up.*&lt;img&gt;.*Follow up.*00:10/s);
+  assert.match(html, /Discussion.*Terms &amp; fees.*00:10.*Pilot.*00:30.*Review &lt;points&gt;/s);
+  assert.match(html, /Review &lt;points&gt;.*Start small.*00:30.*Limit.*One site.*00:45.*Terms.*current rate.*00:10.*Verify.*&lt;script&gt;check.*00:20.*Follow-up.*&lt;img&gt;.*Follow up.*00:48/s);
+  assert.equal(html.split("Follow up").length, 2);
   assert.doesNotMatch(html, /<(script|img|iframe|link|a)\b|url\(/i);
-  const onlyAction = { ...notes.topics[0], items: notes.topics[0].items.slice(1) };
-  const grouped = render({ times: [10000, 30000, 45000] }, { ...notes, topics: [onlyAction, notes.topics[1]] });
-  assert.match(grouped, /Follow up.*00:10/s);
-  assert.doesNotMatch(grouped, /Discussion time/);
-  for (const patch of [{ gap: true }, { originalMissing: true }, { pauses: [{ from: 5, to: 20 }] },
-    { topicStarts: [0, 0] }, { topicStarts: [0, 100000] }, { topicStarts: undefined },
-    { availableFrom: 2 }, { times: [0, 40000, 30000, 45000] }, { times: [0, 10000, 25000, 45000] }]) {
-    const incomplete = render(patch);
-    assert.doesNotMatch(incomplete, /Discussion time/);
-    assert.match(incomplete, /Start soon/);
-  }
+  const action = { heading: "Work", items: [notes.topics[0].items[2]] };
+  const grouped = render({ times: [48000, 10000, 20000] }, { topics: [action, notes.topics[1]] });
+  assert.match(grouped, /current rate.*Follow up.*00:48/s);
+  assert.doesNotMatch(grouped, /Discussion/);
+  const untimed = render({ times: undefined, overviewMs: undefined });
+  assert.match(untimed, /Start small.*One site.*current rate.*Follow up/s);
+  assert.doesNotMatch(untimed, /<time>|Discussion/);
+});
+
+test("timeline-only context remains readable when a timeline cannot be formed", async () => {
+  const { meetingDocument } = await import("../client/meeting-document.ts");
+  const notes = { topics: [{ heading: "Introductions", layout: "timeline",
+    items: [{ label: "Chair", text: "Sam moderated", seq: 1 }] }] };
+  const html = meetingDocument(notes, { times: [0], pauses: [], elapsedMs: 8000 }, 14,
+    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, true);
+  assert.match(html, /Introductions.*Sam moderated.*00:00/s);
 });
 
 test("only the original listener can publish one timestamped card after the Skill loads", async t => {
@@ -1089,10 +1099,10 @@ test("only the original listener can publish one timestamped card after the Skil
   assert.deepEqual(previews[0].item.data.times, [65000]);
   assert.equal(sessions.status(alice, id).published, true);
   const html = meetingDocument(notes, previews[0].item.data, 14, { foreground: "#111", foregroundMuted: "#222", border: "#ccc" },
-    { topics: "Topics", distribution: "Discussion time", verify: "Verify", actions: "Follow-up" }, false);
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
   assert.match(html, /&lt;script&gt;/);
   assert.doesNotMatch(html, /<(script|img|iframe|link|a)\b|url\(/i);
-  assert.match(html, /00:01:05/);
+  assert.match(html, /<time>01:05<\/time>/);
 });
 
 test("cancelling the launch turn before first read cannot transfer it to another turn", async t => {

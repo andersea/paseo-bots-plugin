@@ -54,7 +54,9 @@ A small upward scroll can still be inside a generous bottom threshold. Treat onl
 
 Paging controls that appear after the first full page can shrink a live list. Keep them in the existing header and compare the list height on the latest and middle pages with [a transcript of over 200 lines](agent-guide.md#local-doubao-meetings).
 
-An embedded frame can scroll its parent without delivering the wheel event that tells the chat to stop following. For static cards built from escaped fields, keep scrolling in the chat and isolate styles with Shadow DOM when available. Never insert model-supplied HTML directly. On a long recap, compare scrolling over a paragraph with scrolling in the margin, then append a chat item. The paragraph should stay put in both cases. Verify text selection and a manual return to the latest message.
+An embedded frame can scroll its parent without delivering the wheel event that tells the chat to stop following. For cards built from escaped fields, keep scrolling in the chat and isolate styles with Shadow DOM when available. Never insert model-supplied HTML directly. On a long recap, compare scrolling over a paragraph with scrolling in the margin, then append a chat item. The paragraph should stay put in both cases. Verify text selection and a manual return to the latest message.
+
+On compact Web layouts a parent gesture handler can capture the pointer on the shadow host. A click may then target the host even though the press reached a control inside it. Keep pointer-down events on interactive controls inside the shadow root. Leave wheel events and text selection alone. In an isolated chat, tap different recap markers at a narrow width, check the selected topic after release, swipe along the timeline and scroll over the report body. Repeat with a mouse and arrow keys.
 
 ## Hiding status behind a long composer label
 

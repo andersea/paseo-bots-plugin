@@ -25,13 +25,20 @@ const gaps = z.array(z.object({ source, from: z.number(), to: z.number() }).null
 const seq = z.int().positive();
 const heading = z.string().trim().min(1).max(160);
 const item = z.strictObject({
-  kind: z.enum(["action", "verify"]).optional(),
+  kind: z.enum(["action", "verify", "aside"]).optional(),
   label: z.string().trim().min(1).max(60), text: z.string().trim().min(1).max(1200), seq,
 });
-const topic = z.strictObject({ heading, startSeq: seq.optional(), items: z.array(item).min(1).max(20) });
+const topic = z.strictObject({
+  heading, startSeq: seq.optional(), items: z.array(item).min(1).max(20),
+  marker: z.string().trim().min(1).max(32).optional(), section: heading.optional(),
+  layout: z.enum(["feature", "paragraph", "timeline"]).optional(),
+});
 export const meetingNotes = z.strictObject({
   title: heading, topics: z.array(topic).min(1).max(20),
-  overview: z.strictObject({ headline: heading, summary: z.string().trim().min(1).max(600), seq }).optional(),
+  overview: z.strictObject({
+    headline: heading, summary: z.string().trim().min(1).max(600), seq,
+    illustration: z.enum(["document", "inventory"]).optional(),
+  }).optional(),
 });
 export type MeetingNotes = z.infer<typeof meetingNotes>;
 export const meetingRecap = z.object({
