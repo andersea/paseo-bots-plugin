@@ -37,6 +37,7 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
   let file: FileHandle | undefined;
   let closed = false;
   let failed = false;
+  let readFailed = false;
   let count = 0;
   let chars = 0;
   const recent: TranscriptRow[] = [];
@@ -104,7 +105,7 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
         position = offset;
         committed += batch.length;
         pending = [];
-        failed = false;
+        failed = readFailed;
       } catch {
         failed = true;
         pending = !closed && batch.length <= 500 && batch.reduce((n, row) => n + row.text.length + (row.native?.length ?? 0), 0) <= 32000
@@ -159,8 +160,8 @@ export function createTranscript(openFile: () => Promise<FileHandle> = privateFi
         return lines;
       } catch {
         if (closed) return [];
+        readFailed = true;
         failed = true;
-        await release();
       }
     }
     if (fromFile) return [];

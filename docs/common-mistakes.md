@@ -20,9 +20,9 @@ A silent frame still advances the capture clock. Missing callbacks do not. Waiti
 
 Let each recovery attempt wait for its first frame or a deadline before rebuilding the same source. Replacing a pending stream at every poll can keep slow devices offline indefinitely.
 
-## Losing the verified prefix after a failed append
+## Losing the verified prefix after a transcript I/O failure
 
-A partial write to a transcript or its index must not invalidate the earlier committed rows. Use explicit positions, advance the committed cursor only after both writes succeed and keep a bounded retry batch. Never cite uncommitted display text. Run `node --experimental-strip-types --test tests/meeting-transcript.test.mjs` to exercise disk pressure and recovery.
+A partial write to a transcript or its index must not invalidate the earlier committed rows. Use explicit positions, advance the committed cursor only after both writes succeed and keep a bounded retry batch. Keep the original, index and corrections open after a read failure. A later write cannot verify earlier bytes. Report only cached live coverage and retry original reads from the same files. Never cite uncommitted display text. Run `node --experimental-strip-types --test tests/meeting-transcript.test.mjs` to exercise disk pressure and recovery.
 
 ## Dropping queued frames on stop
 
@@ -51,6 +51,10 @@ Awaiting new input inside a tool keeps the Agent turn occupied even when the hos
 A small upward scroll can still be inside a generous bottom threshold. Treat only rounding error as the bottom, update follow state promptly and keep the visible draft in place while the reader looks back. Removing a row can clamp the scroll offset and restart following. Check the small upward scroll case in `tests/sidebar.test.mjs` and repeat it during speech in the live transcript. Verify that a new line or layout change preserves the reading position and that returning to the end resumes updates.
 
 An embedded frame can scroll its parent without delivering the wheel event that tells the chat to stop following. For static cards built from escaped fields, keep scrolling in the chat and isolate styles with Shadow DOM when available. Never insert model-supplied HTML directly. On a long recap, compare scrolling over a paragraph with scrolling in the margin, then append a chat item. The paragraph should stay put in both cases. Verify text selection and a manual return to the latest message.
+
+## Hiding controls before a replacement mounts
+
+Registration and subscription readiness do not guarantee that a composer control is visible. Keep the timeline fallback until a matching control mounts on that client. Scope the match to host, chat and item, and discard stale deliveries on disconnect. Run the [two-client meeting test](../tests/sidebar.test.mjs) with missing events, reconnection and unmounting.
 
 ## Hiding status behind a long composer label
 

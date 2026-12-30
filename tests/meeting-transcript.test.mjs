@@ -148,3 +148,22 @@ test("disk pressure preserves committed evidence and retries the pending batch",
   assert.deepEqual(await log.page(0, 50, undefined, true), [row(1), row(2), row(3)]);
   assert.equal(log.failed, false);
 });
+
+test("a read fault preserves corrected evidence without restoring full coverage on append", async t => {
+  const { path } = await fixture(t);
+  let file;
+  const log = createTranscript(async () => file = await open(path + ".log", "w+"));
+  t.after(() => log.close());
+  const row = seq => ({ seq, segment: 1, line: seq, text: "original", native: "{}", elapsedMs: seq });
+  await log.append(Array.from({ length: 501 }, (_, i) => row(i + 1)));
+  assert.ok(await log.correct(1, "corrected"));
+  const read = file.read;
+  file.read = async () => { throw Error("EIO"); };
+  assert.deepEqual(await log.page(0, 1, undefined, true), []);
+  file.read = read;
+  await log.append([row(502)]);
+  assert.equal(log.failed, true);
+  assert.equal(log.availableFrom, 3);
+  assert.deepEqual(await log.page(0, 1, undefined, true), [{ ...row(1), original: "original", text: "corrected" }]);
+  assert.deepEqual(await log.page(500, 2, undefined, true), [row(501), row(502)]);
+});

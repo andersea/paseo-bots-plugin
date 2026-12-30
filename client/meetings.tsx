@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ComponentType, type ReactElement, useEffect } from "react";
+import { useSyncExternalStore, useLayoutEffect, useRef, useState, type ComponentType, type ReactElement, useEffect } from "react";
 import { ActivityIndicator, Platform, Pressable, View, type ScrollView as NativeScrollView, type ViewStyle } from "react-native";
 import { QueryClientProvider, type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, useSubscription, useTranslation, type PluginClientContext, type PluginHostProps, type PluginPopoverProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
@@ -261,22 +261,55 @@ export function registerMeetingConsole(client: PluginClientContext, cache: Query
     addComposerPillItem?(item: { id: string; title: ReturnType<typeof messages.message>; Component: ComponentType<PillProps> }): () => void;
   };
   if (!ComposerPill || !host.addComposerPillItem) return;
+  const mounted = new Set<MeetingProps>();
+  const listeners = new Set<() => void>();
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  }
+  function mount(target: MeetingProps) {
+    mounted.add(target);
+    listeners.forEach(listener => listener());
+    return () => {
+      mounted.delete(target);
+      listeners.forEach(listener => listener());
+    };
+  }
+  function Card(props: PluginTimelineItemProps<{ id: string }>) {
+    const visible = () => Array.from(mounted).some(target => target.host.id === props.host.id &&
+      target.agentId === props.agentId && target.id === props.item.data.id);
+    const mountedHere = useSyncExternalStore(subscribe, visible, visible);
+    return <MeetingCard {...props} consoleState={mountedHere ? "visible" : "fallback"} />;
+  }
   function Entry(props: PillProps) {
-    const [id, setId] = useState<string>();
-    useSubscription(meetingConsole, { agentId: props.agentId }, event => setId(event.id));
-    if (!id) return null;
+    return <Subscription {...props} key={JSON.stringify([props.host.id, props.agentId])} />;
+  }
+  function Subscription(props: PillProps) {
+    const [delivery, setDelivery] = useState<{ id: string; live: boolean }>();
+    const { status } = useSubscription(meetingConsole, { agentId: props.agentId }, event =>
+      setDelivery(event.id ? { id: event.id, live: false } : undefined));
+    if (!delivery) return null;
+    if (status !== "live") {
+      if (delivery.live || status !== "connecting") setDelivery(undefined);
+      return null;
+    }
+    if (!delivery.live) setDelivery({ ...delivery, live: true });
+    const { id } = delivery;
     return <QueryClientProvider client={cache}>
-      <MeetingPill {...props} key={id} id={id} cache={cache} />
+      <MeetingPill {...props} mount={mount} key={id} id={id} cache={cache} />
     </QueryClientProvider>;
   }
-  return host.addComposerPillItem({ id: "meeting-console", title: messages.message("meetingConsole"), Component: Entry });
+  const remove = host.addComposerPillItem({ id: "meeting-console", title: messages.message("meetingConsole"), Component: Entry });
+  return { Card, remove };
 }
 
-function MeetingPill({ cache, openPopover, ...props }: MeetingProps & PillProps & { cache: QueryClient }) {
+function MeetingPill({ cache, openPopover, mount, ...props }: MeetingProps & PillProps & { cache: QueryClient; mount(target: MeetingProps): () => void }) {
   const { t } = useTranslation(messages);
   const { monoFontFamily } = useUiMetrics();
   const meeting = useMeeting(props).query.data;
-  if (!ComposerPill || !meeting || meeting.state === "cancelled" || meeting.state === "done") return null;
+  const visible = !!meeting && meeting.state !== "cancelled" && meeting.state !== "done";
+  useEffect(() => visible ? mount(props) : undefined, [visible, mount, props.host.id, props.agentId, props.id]);
+  if (!ComposerPill || !visible) return null;
   const { state } = meeting;
   const title = meeting.title || t("meetingConsole");
   const label = state === "draft" ? t("meetingConfirm") : state === "checking" ? t("minutesChecking")
@@ -295,7 +328,7 @@ function MeetingPill({ cache, openPopover, ...props }: MeetingProps & PillProps 
     </QueryClientProvider>)} />;
 }
 
-export function MeetingCard(props: PluginTimelineItemProps<{ id: string }> & { consoleEnabled?: boolean }) {
+export function MeetingCard(props: PluginTimelineItemProps<{ id: string }> & { consoleState?: "visible" | "fallback" }) {
   return <MeetingView {...props} id={props.item.data.id} />;
 }
 
@@ -316,7 +349,7 @@ function useMeeting({ agentId, host, id }: MeetingProps) {
   return { query, invoke, target, key };
 }
 
-function MeetingView(props: MeetingProps & { consoleEnabled?: boolean; close?: () => void }) {
+function MeetingView(props: MeetingProps & { consoleState?: "visible" | "fallback"; close?: () => void }) {
   const { theme, agentId, host, layout, id, close } = props;
   const { t, locale } = useTranslation(messages);
   const cache = useQueryClient();
@@ -337,7 +370,8 @@ function MeetingView(props: MeetingProps & { consoleEnabled?: boolean; close?: (
     if (close && meeting?.published) toast.show(t(meeting.local && meeting.simulated ? "meetingReplayPosted" : "meetingPosted"));
   }, [close, meeting?.published]);
   useEffect(() => { if (finished && close) close(); }, [finished, close]);
-  if ((props.consoleEnabled && meeting?.state !== "done") || (finished && close)) return null;
+  if (finished && close) return null;
+  if (props.consoleState && meeting?.state !== "done" && (props.consoleState === "visible" || finished)) return null;
   const viewer = showTranscript && <Transcript inline={!!close} key={meeting?.state === "done" ? "final" : "live"} theme={theme} agentId={agentId} id={id} meeting={meeting} close={() => setShowTranscript(false)} />;
   const retryReplay = meeting?.state === "done" && meeting.local && meeting.simulated && meeting.recap?.hasText && !meeting.published &&
     <Button theme={theme} label={t("retry")} busy={control.isPending} onPress={() => control.mutate({ action: "end", version: meeting.version })} />;
