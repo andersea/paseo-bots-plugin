@@ -12,6 +12,9 @@ export const approvalSettings = defineSettings({
     approveMcpChanges: z.boolean().default(true),
     autoExtractMemories: z.boolean().default(true),
     memoryExtractorModel: z.preprocess((value) => {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined));
+      }
       if (typeof value !== "string") return value;
       const [provider, ...model] = value.trim().split("/");
       return value.trim() ? { provider, model: model.join("/") } : null;
