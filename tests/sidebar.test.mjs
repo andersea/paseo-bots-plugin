@@ -1709,3 +1709,86 @@ test("event editor and chat show the same choices and connection actions are ind
     assert.deepEqual(actions, ["connect demo", "demo", "connect signal", "signal"]);
   }
 });
+
+test("meeting progress follows source checks, speech, stopping and recap generation", () => {
+  const { MeetingCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
+  const client = new QueryClient();
+  const render = (state, backlog = 0, gaps = [], extra = {}) => {
+    client.setQueryData(["minutes", "agent", "demo", "host"], {
+      state, connected: true, local: true, name: "Bot", environment: "offline", mode: "called", elapsedMs: 1000,
+      language: { output: "original" }, audio: { mic: "speaking", backlog }, gap: !!gaps.length, gaps, ...extra,
+    });
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MeetingCard,
+      { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
+  };
+  assert.match(render("checking"), /aria-label="minutesChecking"/);
+  assert.match(render("active", 240), /aria-label="meetingRecognizing"/);
+  for (const markup of [render("paused", 240), render("active"), render("active", 12000)]) {
+    assert.doesNotMatch(markup, /meetingRecognizing/);
+  }
+  assert.match(render("stopping"), /aria-label="minutesStopCheck"/);
+  assert.doesNotMatch(render("stopFailed"), /minutesStopCheck/);
+  assert.match(render("processing"), /aria-label="minutesProcessing"/);
+  const recap = (listener, hasText = true, published = false) => render("done", 0, [], {
+    listener, published, recap: { hasText, output: "original", pauses: [], elapsedMs: 5000 },
+  });
+  for (const state of ["starting", "listening"]) assert.match(recap(state), /aria-label="minutesTail"/);
+  assert.match(recap("finished"), /aria-label="minutesTailRead"/);
+  for (const markup of [recap("interrupted"), recap("finished", false), recap("finished", true, true), recap(undefined)]) {
+    assert.doesNotMatch(markup, /minutesTail/);
+  }
+  const many = render("active", 0, Array.from({ length: 32 }, (_, i) => ({ source: "mic", from: i * 1000, to: i * 1000 + 300 })));
+  assert.match(many, /meetingGapDetails/);
+  assert.doesNotMatch(many, /00:00:31/);
+  client.clear();
+});
+
+test("live and final transcript rows distinguish both sides without editing controls", () => {
+  const { Transcript } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
+  const client = new QueryClient();
+  for (const state of ["active", "done"]) {
+    const meeting = { local: true, state, connected: true, transcriptAvailable: true };
+    const lines = [
+      { seq: 1, source: "system", elapsedMs: 10, text: "什么时候上线" },
+      { seq: 2, source: "mic", elapsedMs: 1100, text: "周五" },
+    ];
+    client.setQueryData(["minutes-transcript", "agent", "demo", state === "done", undefined], {
+      meeting, transcript: { lines, partial: { text: "还要测试", source: "mic", elapsedMs: 2000 } },
+    });
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript,
+      { theme, meeting, agentId: "agent", id: "demo", close() {} })));
+    assert.match(html, /meetingOtherSide.*什么时候上线.*meetingMySide.*周五/);
+    assert.doesNotMatch(html, /meetingMic|meetingSystem|meetingCorrection/);
+    assert.equal(html.includes("还要测试"), state === "active");
+  }
+  client.clear();
+});
+
+test("a small upward scroll holds the transcript until the reader returns to the bottom", t => {
+  const client = new QueryClient();
+  const meeting = { state: "active", connected: true };
+  client.setQueryData(["minutes-transcript", "agent", "demo", false, undefined], {
+    meeting, transcript: { lines: [{ seq: 1, elapsedMs: 0, text: "Hello" }] },
+  });
+  let viewer;
+  let jumps = 0;
+  t.mock.method(stubs["@getpaseo/plugin/client/ui"], "ScrollView", props => {
+    viewer = props;
+    props.ref.current = { scrollToEnd() { jumps++; } };
+    return null;
+  });
+  const { Transcript } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
+  const scroll = y => viewer.onScroll({ nativeEvent: {
+    contentSize: { height: 600 }, layoutMeasurement: { height: 200 }, contentOffset: { y },
+  } });
+  renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript,
+    { theme, meeting, agentId: "agent", id: "demo", close() {} })));
+  scroll(384);
+  viewer.onContentSizeChange(300, 660);
+  viewer.onLayout();
+  assert.equal(jumps, 0);
+  scroll(400);
+  viewer.onContentSizeChange(300, 700);
+  assert.equal(jumps, 1);
+  client.clear();
+});

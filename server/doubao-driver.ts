@@ -118,7 +118,8 @@ async function capture(path: string, args: string[], binary: string, signal?: Ab
     await worker.close();
     throw Error("disconnected");
   }
-  const speech = createSpeech(worker.recognize);
+  let onChange: ((final: boolean) => void) | undefined;
+  const speech = createSpeech(worker, final => onChange?.(final));
   const sources: Source[] = args.length ? ["mic", "system"] : ["mic"];
   const tracks = { mic: audioTrack("mic", speech), system: audioTrack("system", speech) };
   const child = spawn(path, args, { stdio: ["pipe", "pipe", "ignore"] });
@@ -214,6 +215,8 @@ async function capture(path: string, args: string[], binary: string, signal?: Ab
             ? "speaking"
             : "quiet",
     }),
+    partial: speech.partial,
+    onChange(listener) { onChange = listener; },
     gaps: speech.gaps,
     incomplete: speech.incomplete,
     async read() {

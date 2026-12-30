@@ -43,7 +43,7 @@ try {
     assert.ok(draft?.simulated);
     if (process.env.PASEO_BOTS_MEETING_REPLAY) {
       assert.ok(draft.local);
-      assert.deepEqual(draft.language, { recognition: "zh", output: "simplified" });
+      assert.deepEqual(draft.language, { recognition: "auto", output: "original" });
     }
     bots.push({ name, agentId, draftId: draft.id });
   }

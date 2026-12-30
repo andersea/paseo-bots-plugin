@@ -131,7 +131,7 @@ export default function contribute(server: PluginServerContext) {
   const connectService = dataPath.then((path) => createConnect(path, lifetime.signal, {
     "remote-mcp": remoteMcpProvider, composio: createComposioProvider(), "lark-cli": larkCliProvider, "apple-apps": appleAppsProvider, obsidian: obsidianProvider, minutes: minutes.provider,
   }));
-  const meetingAgent = registerMeetingAgent(server, meetings, connectService, meetingOwner, meetings.simulated);
+  const meetingAgent = registerMeetingAgent(server, meetings, connectService, meetingOwner, meetings.simulated, backgroundPaseo);
   const connectAgent = registerConnectAgent(server, dataPath, connectService, canConnect, meetingAgent);
 
   const mcpStdio = createPrivateMcpStdio(lifetime.signal);
@@ -3228,7 +3228,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     if (meetings.awaitingTurn(agent.id)) await meetingAgent.bindTurn(paseo, agent.id, turnId);
-    meetings.turnEnded(agent.id, turnId);
+    meetings.turnEnded(agent.id, turnId, outcome.kind === "completed");
     void starters.publish(paseo, agent.id).catch(() => console.warn("Could not publish starter review"));
     if (agent.metadata?.[TEAM]) {
       await teams.after(paseo, agent.id, turnId, outcome);

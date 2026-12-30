@@ -707,7 +707,7 @@ async function listenerFixture(t, options = {}) {
   const { registerConnectAgent } = await import("../server/connect-agent.ts");
   const { createPaseoApi } = await import("@getpaseo/client");
   const feed = [], tail = [], sends = [], cards = [];
-  const sessions = createMeetings({ simulated: true, start: async () => ({
+  const sessions = createMeetings({ local: options.local, simulated: !options.local, start: async () => ({
     originalConfirmed: options.originalConfirmed,
     processed: options.processed,
     read: async () => feed.splice(0), readFinal: async () => tail.splice(0), stop: async () => true,
@@ -727,15 +727,15 @@ async function listenerFixture(t, options = {}) {
   });
   let rpc;
   const agent = registerMeetingAgent({ handle: (_, fn) => { rpc = fn; } }, sessions, service,
-    async (_, id) => id === alice.agentId ? { ...owner } : bob, true);
+    async (_, id) => id === alice.agentId ? { ...owner } : bob, !options.local);
   const { tool } = registerConnectAgent({ handle() {} }, Promise.resolve("/unused"), service, async () => true, agent);
   const { id } = await agent.propose(paseo, alice.agentId);
   const call = fields => rpc({ agentId: alice.agentId, id, locale: options.locale ?? "zh", ...fields }, { paseo });
   const act = (action, fields) => call({ control: { action, version: sessions.status(alice, id).version, ...fields } });
-  const start = { action: "start", version: 0, mode: "listen", environment: "offline",
+  const start = { action: "start", version: 0, mode: options.mode ?? "listen", environment: "offline",
     language: { recognition: "zh", output: "simplified" } };
   await Promise.all([call({ control: start }), call({ control: start })]);
-  await agent.bindTurn(paseo, owner.agentId, owner.turnId);
+  if (sends.length) await agent.bindTurn(paseo, owner.agentId, owner.turnId);
   const pull = async (afterSeq, { agentId = alice.agentId, meetingId = id, phase = "live", signal = new AbortController().signal } = {}) => {
     const input = tool.input.parse({ action: "meeting_read", app: "minutes",
       ...(afterSeq === undefined ? {} : { meetingId, afterSeq, phase }) });
@@ -1250,4 +1250,120 @@ test("processed audio binds to its own WAV, keeps timestamps and respects later 
   await writeFile(path, "manual edit");
   assert.equal(await result.setTitle("replacement"), false);
   assert.equal(await readFile(path, "utf8"), "manual edit");
+});
+
+function localLine(line, text) {
+  return { line, text, source: "mic", offsetMs: line * 1000, native: JSON.stringify({ text, source: "mic" }) };
+}
+
+test("local called mode stays idle, reads only on a bound mention and wakes again for the complete recap", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { feed, tail, sessions, owner, id, sends, act, pull, publish } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(...Array.from({ length: 60 }, (_, i) => localLine(i + 1, "普通讨论")));
+  await sessions.poll();
+  t.mock.timers.tick(100_000);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  feed.push(localLine(61, "Da 5 id，请确认发布时间。"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].options.activeTurnBehavior, "queue");
+  assert.doesNotMatch(sends[0].text, /发布时间/);
+  assert.equal(await pull(undefined, { agentId: bob.agentId }), null);
+  t.mock.timers.tick(90_000);
+  assert.ok(sessions.awaitingTurn(owner.agentId));
+  const page = await pull();
+  assert.equal(page.lines.at(-1).seq, 61);
+  assert.ok(page.lines.length <= 6);
+  assert.equal(page.batchComplete, true);
+  assert.match(page.instruction, /end this turn/i);
+  assert.equal(await pull(page.nextSeq), null);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  assert.equal(sessions.status(owner, id).canReconnect, false);
+  tail.push(localLine(62, "周五发布"));
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "recap";
+  const first = await pull();
+  assert.equal(first.phase, "original");
+  assert.equal(first.lines[0].seq, 1);
+  const last = await pull(first.nextSeq, { phase: first.nextPhase });
+  assert.equal(last.originalRead, 62);
+  assert.equal(last.originalComplete, true);
+  assert.match(last.skill, /meeting_publish/);
+  assert.equal((await publish({ title: "确认", topics: [{ heading: "发布", items: [{ label: "时间", text: "周五", seq: 62 }] }] })).isError, undefined);
+});
+
+for (const mode of ["listen", "join"]) test("local " + mode + " batches speech and coalesces queued work on stop", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode });
+  feed.push(localLine(1, "第一句"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  t.mock.timers.tick(60_000);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  const batch = await pull();
+  assert.equal(batch.batchComplete, true);
+  assert.equal(batch.lines.length, 1);
+  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 2, "新内容")));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 2);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "next";
+  const original = await pull();
+  assert.equal(original.phase, "original");
+  assert.equal(original.originalRead, 13);
+});
+
+test("a name split by the recognizer wakes the same Bot and cancellation still permits a recap", async t => {
+  const { feed, sessions, owner, sends, act, pull, id } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(localLine(1, "请问 Da"));
+  await sessions.poll();
+  feed.push(localLine(2, "5id 可以解释一下吗？"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  assert.equal((await pull()).batchComplete, true);
+  sessions.turnEnded(owner.agentId, owner.turnId, false);
+  assert.equal(sessions.status(owner, id).canReconnect, true);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "recap";
+  assert.equal((await pull()).originalRead, 2);
+});
+
+test("switching out of called mode only batches new speech and waits for a live turn to finish before recap", async t => {
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(...Array.from({ length: 20 }, (_, i) => localLine(i + 1, "旁白")));
+  await sessions.poll();
+  await act("mode", { mode: "listen" });
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 21, "讨论")));
+  await sessions.poll();
+  await settle();
+  assert.equal((await pull()).lines[0].seq, 21);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 1);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  await settle();
+  owner.turnId = "recap";
+  assert.equal(sends.length, 2);
+  assert.equal((await pull()).originalRead, 32);
 });

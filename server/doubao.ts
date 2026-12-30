@@ -57,17 +57,13 @@ export function offlineWorker(binary: string) {
     await worker?.closed;
     worker = undefined;
   }
-  async function recognize(pcm: Buffer) {
+  let seq = 0;
+  async function send(op: "begin" | "chunk" | "end", data?: Buffer) {
     if (stopped) throw Error("engine");
+    if (op === "begin") seq = 0;
     const current = (worker ??= launch());
     try {
-      await current.call("begin", 0);
-      let seq = 1;
-      for (let i = 0; i < pcm.length; i += 6400) {
-        await current.call("chunk", seq++, pcm.subarray(i, i + 6400));
-        await delay(50);
-      }
-      return await current.call("end", seq);
+      return await current.call(op, seq++, data);
     } catch {
       await reset();
       throw Error("engine");
@@ -84,7 +80,9 @@ export function offlineWorker(binary: string) {
     }
   }
   return {
-    recognize,
+    begin: () => send("begin"),
+    chunk: (pcm: Buffer) => send("chunk", pcm),
+    end: () => send("end"),
     prepare,
     async close() {
       stopped = true;
@@ -94,22 +92,37 @@ export function offlineWorker(binary: string) {
 }
 
 export type Source = "mic" | "system";
-type Turn = { source: Source; start: number; end: number; frames: Buffer[]; quiet: number; ready: boolean };
+type Turn = {
+  source: Source; start: number; end: number; frames: Buffer[]; quiet: number; ready: boolean;
+  sent: number; preview: string; retried?: boolean;
+};
 export type Gap = { source: Source; from: number; to: number };
 
-export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
+const maxBufferedFrames = 3000;
+
+function truncated(previous: string, text: string) {
+  const plain = (value: string) => value.replace(/[\s\p{P}]/gu, "");
+  const before = plain(previous);
+  const next = plain(text);
+  const loss = before.length - next.length;
+  return loss > 0 && (before.endsWith(next) || (loss >= 3 && loss * 3 >= before.length));
+}
+
+type Stream = Pick<ReturnType<typeof offlineWorker>, "begin" | "chunk" | "end">;
+
+export function createSpeech(worker: Stream, changed?: (final: boolean) => void) {
   const pending: Turn[] = [];
   const tracks = {
-    mic: { pre: [] as Buffer[], current: undefined as Turn | undefined, count: 0 },
-    system: { pre: [] as Buffer[], current: undefined as Turn | undefined, count: 0 },
+    mic: { pre: [] as Buffer[], current: undefined as Turn | undefined, count: 0, noise: 65 },
+    system: { pre: [] as Buffer[], current: undefined as Turn | undefined, count: 0, noise: 65 },
   };
   let line = 0;
-  const rows: TranscriptLine[] = [];
+  const rows: Omit<TranscriptLine, "line">[] = [];
   const gaps: Gap[] = [];
   let lost = false;
+  let active: Turn | undefined;
   let running: Promise<void> | undefined;
   let finishing = false;
-  let retrying = false;
 
   function recordGap(range: Gap) {
     if (gaps.length < 32) gaps.push(range);
@@ -123,6 +136,7 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
 
   function interrupt(source: Source) {
     const track = tracks[source];
+    track.noise = 65;
     if (track.current) track.current.ready = true;
     track.current = undefined;
     track.pre = [];
@@ -130,18 +144,42 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
   }
 
   function remove(turn: Turn) {
+    if (active === turn) active = undefined;
+    if (tracks[turn.source].current === turn) tracks[turn.source].current = undefined;
     pending.splice(pending.indexOf(turn), 1);
     tracks[turn.source].count -= turn.frames.length;
   }
 
+  function runnable() {
+    const turn = active ?? pending[0];
+    return turn && (turn.ready || turn.frames.length - turn.sent >= 10);
+  }
+
   async function drain() {
-    while (pending[0]?.ready) {
-      const turn = pending[0];
-      const { source, start: offsetMs, end } = turn;
+    while (runnable()) {
+      const turn: Turn = active ?? pending[0];
+      const { source, start: offsetMs } = turn;
       try {
-        const text = (await recognize(Buffer.concat(turn.frames))).trim().slice(0, 4000);
-        retrying = false;
-        if (!pending.includes(turn)) continue;
+        if (active !== turn) {
+          active = turn;
+          await worker.begin();
+        }
+        if (active !== turn) continue;
+        if (turn.sent < turn.frames.length) {
+          const frames = turn.frames.slice(turn.sent, turn.sent + 10);
+          const draft = (await worker.chunk(Buffer.concat(frames))).trim().slice(0, 4000);
+          if (active !== turn) continue;
+          turn.sent += frames.length;
+          if (draft && draft !== turn.preview && !truncated(turn.preview, draft)) {
+            turn.preview = draft;
+            changed?.(false);
+          }
+          continue;
+        }
+        const text = (await worker.end()).trim().slice(0, 4000);
+        if (active !== turn) continue;
+        if (truncated(turn.preview, text)) throw Error("Incomplete transcript");
+        const end = turn.end;
         if (text) {
           if (rows.length >= 500) {
             rows.shift();
@@ -149,27 +187,29 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
           }
           rows.push({
             source,
-            line: ++line,
             text,
             offsetMs,
             native: JSON.stringify({ source, offset_ms: offsetMs, end_ms: end, text }),
           });
         }
       } catch {
-        if (!pending.includes(turn)) continue;
-        if (!retrying || !finishing) {
-          retrying = true;
+        if (active !== turn) continue;
+        if (!turn.retried) {
+          turn.retried = true;
+          turn.sent = 0;
+          active = undefined;
           await delay(500);
           continue;
         }
-        recordGap({ source, from: offsetMs, to: end });
+        recordGap({ source, from: offsetMs, to: turn.end });
       }
       remove(turn);
+      changed?.(true);
     }
   }
 
   function pump() {
-    if (!running && pending[0]?.ready)
+    if (!running && runnable())
       running = drain().finally(() => {
         running = undefined;
         pump();
@@ -182,20 +222,23 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
     const track = tracks[source];
     let energy = 0;
     for (let i = 0; i < 640; i += 2) energy += frame.readInt16LE(i) ** 2;
-    const quiet = energy < 320 * 120 ** 2;
+    const rms = Math.sqrt(energy / 320);
+    const quiet = rms <= Math.max(0.006 * 32768, 3 * track.noise);
+    if (quiet) track.noise += (rms - track.noise) * 0.05;
     if (!track.current && quiet) {
       track.pre.push(frame);
       if (track.pre.length > 10) track.pre.shift();
       return;
     }
-    if (track.count + track.pre.length >= 3000) {
+    if (track.count + track.pre.length >= maxBufferedFrames) {
       const oldest = pending.find((t) => t.source === source)!;
       remove(oldest);
+      changed?.(true);
       recordGap({ source, from: oldest.start, to: oldest.end });
     }
     if (!track.current) {
       const start = Math.max(0, ms - track.pre.length * 20);
-      track.current = { source, start, end: ms, frames: track.pre, quiet: 0, ready: false };
+      track.current = { source, start, end: ms, frames: track.pre, quiet: 0, ready: false, sent: 0, preview: "" };
       track.count += track.pre.length;
       track.pre = [];
       pending.push(track.current);
@@ -206,7 +249,8 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
     track.count++;
     turn.end = ms + 20;
     turn.quiet = quiet ? turn.quiet + 1 : 0;
-    if (turn.quiet >= 20 || turn.frames.length >= 250) {
+    // Reserve half the replay buffer for incoming audio while a continuous stream finalizes.
+    if (turn.quiet >= 18 || turn.frames.length >= maxBufferedFrames / 2) {
       turn.ready = true;
       track.current = undefined;
     }
@@ -218,14 +262,26 @@ export function createSpeech(recognize: (pcm: Buffer) => Promise<string>) {
     push,
     gap,
     interrupt,
-    read: () => rows.splice(0),
+    partial: () => active?.preview ? { text: active.preview, source: active.source, offsetMs: active.start } : undefined,
+    read(): TranscriptLine[] {
+      // A late frame from the other source may precede a stream already being decoded.
+      rows.sort((a, b) => a.offsetMs - b.offsetMs);
+      const firstPending = pending[0]?.start ?? Infinity;
+      const blocked = rows.findIndex(row => row.offsetMs > firstPending);
+      return rows.splice(0, blocked < 0 ? rows.length : blocked).map(row => ({ ...row, line: ++line }));
+    },
     gaps: () => gaps.splice(0),
     incomplete: () => lost,
-    backlog: () => Math.max(tracks.mic.count, tracks.system.count) * 20,
-    retrying: () => retrying,
+    backlog: () => Math.max(
+      active ? 1 : 0,
+      tracks.mic.count - (active?.source === "mic" ? active.sent : 0),
+      tracks.system.count - (active?.source === "system" ? active.sent : 0),
+    ) * 20,
+    retrying: () => !!(active ?? pending[0])?.retried,
     discard(report = false) {
       if (report) for (const turn of pending) recordGap({ source: turn.source, from: turn.start, to: turn.end });
       finishing = true;
+      active = undefined;
       pending.length = 0;
       if (!report) rows.length = 0;
       for (const track of Object.values(tracks)) {

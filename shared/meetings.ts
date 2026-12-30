@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { connectLocale } from "./connect.ts";
 import { minutesLanguage, minutesOutput } from "./minutes-language.ts";
@@ -55,6 +55,11 @@ export const meetingSnapshot = z.object({
 export const meetingCard = z.object({ id: z.uuid() });
 export const meetingCardKind = "bot-minutes-meeting";
 export const meetingRecapKind = "bot-minutes-recap";
+export const transcriptChanges = defineSubscription({
+  name: "bot-meeting-transcript-changes",
+  input: meetingCard.extend({ agentId: z.string().min(1) }),
+  event: z.object({ changed: z.literal(true) }),
+});
 export const meetingRpc = defineRpc({
   name: "bot-minutes-meeting",
   input: z.union([
@@ -63,6 +68,7 @@ export const meetingRpc = defineRpc({
     z.strictObject({ replayDraft: z.literal(true), agentId: z.string().min(1), environment: meetingEnvironment.optional(), mode: meetingMode.optional() }),
   ]),
   output: z.object({ meeting: meetingSnapshot.optional(), transcript: z.object({
+    partial: evidence.pick({ source: true, text: true, elapsedMs: true }).optional(),
     lines: z.array(evidence.extend({ seq: z.int().positive() })), nextSeq: version, hasMore: z.boolean(), hasEarlier: z.boolean(), gaps, gap: z.boolean(),
   }).optional() }),
 });

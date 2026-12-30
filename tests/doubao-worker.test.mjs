@@ -36,7 +36,12 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
 `, { mode: 0o700 });
     await install(fault);
     const pcm = Buffer.alloc(640, 27);
-    await assert.rejects(worker.recognize(pcm), /engine/);
+    const recognize = async () => {
+      await worker.begin();
+      await worker.chunk(pcm);
+      return worker.end();
+    };
+    await assert.rejects(recognize(), /engine/);
     assert.equal(received.length, 1);
     const failure = received[0];
     assert.equal(failure.reason, reason);
@@ -48,8 +53,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
       assert.equal(failure.signal, "SIGKILL");
     }
     await install("");
-    assert.equal(await worker.recognize(pcm), "private response");
-    assert.equal(await worker.recognize(pcm), "private response");
+    assert.equal(await recognize(), "private response");
+    assert.equal(await recognize(), "private response");
     await worker.close();
     assert.equal(received.length, 1);
     assert.ok(!JSON.stringify(received).includes("private"));

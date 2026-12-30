@@ -28,8 +28,26 @@ A partial write to a transcript or its index must not invalidate the earlier com
 
 Immediately killing a producer can discard frames it has already captured. Close its input, stop capture, drain queued output and wait for exit with a bounded timeout before finalizing the recognizer. Keep revocation immediate. Sample process memory asynchronously so measurement does not block stream consumption. Verify with the synthetic replay in the Agent guide, ending during speech and comparing each last source timestamp against the stop time.
 
+## Waiting for complete utterances before decoding
+
+Fixed recording windows delay first text and can split a word. Stream frames into the recognizer as they arrive. Use captured silence to finalize, keep enough replay capacity for incoming speech and reject clearly truncated final results. Send change notifications when drafts change and when final rows are available. Keep drafts out of stable sequence numbers, Bot triggers and citations. Test speech crossing a five-second boundary, overlapping sources, a stalled input, replay and a pause with `node --experimental-strip-types --test tests/doubao.test.mjs`. Compare the same paced samples with Live and record time to first text, latency after speech ends and character errors separately.
+
 ## Mistaking a blocked worker for slow recognition
 
 A native helper that repeatedly writes to an undrained pipe can stall after a predictable number of calls. Nonblocking mode on the read end does not protect the writer. Keep each pointer probe independent, bound its write to one byte and close both descriptors. Reproduce with full utterances without memory sampling and check where the worker waits. A signal sent by a deadline handler is distinct from a spontaneous exit. Track the initiating failure separately from the eventual exit code or signal. Never log protocol bodies, PCM or transcript text.
 
 Run `node --experimental-strip-types --test tests/doubao-worker.test.mjs` for failure classification and the [Agent guide](agent-guide.md#local-doubao-meetings) soak for single-process acceptance. Count launches as well as sampled PIDs. Keep intentional fault injection out of the memory run.
+
+## Treating converter buffering as lost audio
+
+A capture tap can contain more frames than a converter requests. Passing the entire tap once can defer samples to a later timestamp. Both microphone and system audio can then show false gaps, trim valid overlap and force short recognition jobs. Feed each request its share of the original buffer, in order, before declaring the input exhausted. Preserve real device gaps and handoffs. Run `node --experimental-strip-types --test tests/doubao.test.mjs` on macOS and check that 100 ms taps at 48 kHz produce one continuous four-second utterance.
+
+## Holding a chat turn open for background work
+
+Awaiting new input inside a tool keeps the Agent turn occupied even when the host can collect the data independently. For recordings and other ongoing streams, queue a signal only for actionable data. Bind reads to the verified message and owner, freeze each batch and finish its turn. Keep the original evidence available for the final pass. Show progress as soon as a stop request starts and defer to newer host state as it arrives. Distinguish pending reads and note generation from failure, empty text and publication. Check the meeting progress cases in `tests/sidebar.test.mjs`. Run `node --experimental-strip-types --test tests/minutes.test.mjs` to check idle periods, split names, queued batches, cancellation, mode switches and final publication.
+
+## Pulling readers back to the end of a live list
+
+A small upward scroll can still be inside a generous bottom threshold. Treat only rounding error as the bottom, update follow state promptly and keep the visible draft in place while the reader looks back. Removing a row can clamp the scroll offset and restart following. Check the small upward scroll case in `tests/sidebar.test.mjs` and repeat it during speech in the live transcript. Verify that a new line or layout change preserves the reading position and that returning to the end resumes updates.
+
+An embedded frame can scroll its parent without delivering the wheel event that tells the chat to stop following. For static cards built from escaped fields, keep scrolling in the chat and isolate styles with Shadow DOM when available. Never insert model-supplied HTML directly. On a long recap, compare scrolling over a paragraph with scrolling in the margin, then append a chat item. The paragraph should stay put in both cases. Verify text selection and a manual return to the latest message.

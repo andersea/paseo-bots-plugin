@@ -1,16 +1,16 @@
-import { useRef, useState, type ComponentType, type CSSProperties } from "react";
-import { Platform, Pressable, View, type ScrollView as NativeScrollView, type ViewStyle } from "react-native";
+import { useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties } from "react";
+import { ActivityIndicator, Platform, Pressable, View, type ScrollView as NativeScrollView, type ViewStyle } from "react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRpc, useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription, useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as HostUI from "@getpaseo/plugin/client/ui";
 import { luminance } from "./colors";
 import { clock, meetingDocument } from "./meeting-document";
-import { meetingEnvironment, meetingMode, meetingRpc, type MeetingAction, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings";
+import { meetingEnvironment, meetingMode, meetingRpc, transcriptChanges, type MeetingAction, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings";
 import { SelectField } from "./rnr/select";
 import { MinutesLanguageFields } from "./minutes-language";
 import { MinutesConnectRow } from "./connect";
 import { meetingOutputCopy, messages } from "./strings";
-import { ActionBar, Button, Field, FieldGroup, FormCard, ModalLoading, ModalText, Muted, Status, UiMetrics,
+import { ActionBar, Button, Disclosure, Field, FieldGroup, FormCard, ModalLoading, ModalText, Muted, Status, UiMetrics,
   row, wrapRow, useFieldLayout, useUiMetrics, type Theme } from "./ui";
 
 const { Icon, Modal, ScrollView } = HostUI;
@@ -89,33 +89,62 @@ function gapText(t: (key: "meetingMic" | "meetingSystem") => string, copy: Retur
     range ? (range.source ? t(range.source === "mic" ? "meetingMic" : "meetingSystem") + " " : "") + clock(range.from) + "–" + clock(range.to) + (range.source ? " (" + (range.to - range.from) + " ms)" : "") : copy.unknown).join(" · ");
 }
 
-function Transcript({ theme, agentId, id, meeting, close }: {
+function GapNotice({ theme, copy, gaps }: {
+  theme: Theme; copy: ReturnType<typeof meetingOutputCopy>; gaps: MeetingSnapshot["gaps"];
+}) {
+  const { t } = useTranslation(messages);
+  const detail = <Muted theme={theme}>{gapText(t, copy, gaps)}</Muted>;
+  if (!gaps || gaps.length <= 1) return detail;
+  return <Disclosure theme={theme} title={t("meetingGapDetails")} icon="CircleAlert">{detail}</Disclosure>;
+}
+
+function recognizing(meeting: MeetingSnapshot) {
+  const { audio } = meeting;
+  return meeting.state === "active" && audio && !audio.retrying && audio.backlog > 0 && audio.backlog < 10000;
+}
+
+function MeetingProgress({ theme, label }: { theme: Theme; label: string }) {
+  return <View style={{ ...row, gap: 6 }}>
+    <ActivityIndicator size={14} color={theme.colors.foregroundMuted} accessibilityLabel={label} />
+    <View style={{ flexShrink: 1 }}><Muted theme={theme}>{label}</Muted></View>
+  </View>;
+}
+
+function TranscriptLine({ theme, line, draft }: {
+  theme: Theme; line: { text: string; elapsedMs: number; source?: "mic" | "system" }; draft?: boolean;
+}) {
+  const { t } = useTranslation(messages);
+  const mine = line.source === "mic";
+  const time = clock(line.elapsedMs);
+  const side = line.source && t(mine ? "meetingMySide" : "meetingOtherSide");
+  return <View accessible accessibilityLabel={[side, time, line.text].filter(Boolean).join(" ")}
+    style={{ alignSelf: mine ? "flex-end" : "flex-start", alignItems: mine ? "flex-end" : "flex-start",
+      maxWidth: line.source ? "86%" : "100%", gap: 4 }}>
+    <View style={{ maxWidth: "100%", backgroundColor: mine ? theme.colors.surface2 : undefined,
+      paddingHorizontal: mine ? 12 : 0, paddingVertical: mine ? 8 : 0, borderRadius: 12 }}>
+      <ModalText theme={theme} wrap muted={draft}>{line.text}</ModalText>
+    </View>
+    <Muted theme={theme}>{time}</Muted>
+  </View>;
+}
+
+export function Transcript({ theme, agentId, id, meeting, close }: {
   theme: Theme; agentId: string; id: string; meeting?: MeetingSnapshot | null; close(): void;
 }) {
   const { t } = useTranslation(messages);
   const invoke = useRpc(meetingRpc);
   const cache = useQueryClient();
-  const [edit, setEdit] = useState<{ seq: number; text: string }>();
-  const correction = useMutation({
-    mutationFn: async ({ seq, text }: { seq: number; text: string }) => {
-      if (!meeting) throw Error();
-      const response = await invoke({ id, agentId, control: { action: "correct", seq, text, version: meeting.version },
-        read: { afterSeq: seq - 1, limit: 1 } });
-      if (response.transcript?.lines[0]?.text !== text.trim()) throw Error();
-    },
-    onSuccess: async () => {
-      await cache.invalidateQueries({ queryKey: ["minutes-transcript", agentId, id] });
-      await cache.invalidateQueries({ queryKey: ["minutes", agentId, id] });
-      setEdit(undefined);
-    },
-  });
   const scroll = useRef<NativeScrollView>(null);
   const follow = useRef(true);
   const [history, setHistory] = useState(false);
   const [cursor, setCursor] = useState<{ beforeSeq?: number; afterSeq: number }>();
+  const key = ["minutes-transcript", agentId, id, meeting?.state === "done", cursor];
+  const changes = useSubscription(transcriptChanges, { id, agentId }, () => {
+    if (!cursor && !history) void cache.invalidateQueries({ queryKey: key });
+  });
   const query = useQuery({
-    queryKey: ["minutes-transcript", agentId, id, meeting?.state === "done", cursor], gcTime: 0,
-    refetchInterval: !edit && !cursor && !history ? 1500 : false, refetchOnWindowFocus: false,
+    queryKey: key, gcTime: 0,
+    refetchInterval: !cursor && !history && changes.status !== "live" ? 1500 : false, refetchOnWindowFocus: false,
     queryFn: () => invoke({ id, agentId, read: {
       ...(cursor ?? { afterSeq: 0, beforeSeq: Number.MAX_SAFE_INTEGER }), limit: 100,
     } }),
@@ -123,6 +152,7 @@ function Transcript({ theme, agentId, id, meeting, close }: {
   const page = meeting?.connected && !query.isError && (meeting.state !== "done" || meeting.transcriptAvailable)
     ? query.data?.transcript : undefined;
   const state = meeting?.state;
+  const partial = state === "active" && !cursor ? page?.partial : undefined;
   const notice = !meeting ? "minutesExpired" : !meeting.connected ? "minutesDisconnected"
     : state === "done" && !meeting.transcriptAvailable ? "minutesExpired"
     : state === "paused" ? "minutesStopped"
@@ -131,7 +161,7 @@ function Transcript({ theme, agentId, id, meeting, close }: {
     : query.isError ? "connectUnavailable" : query.isPending ? "loading"
     : !query.data?.meeting ? "minutesExpired" : !query.data.meeting.connected ? "minutesDisconnected"
     : !page ? "connectUnavailable" : state !== "done" && meeting.listener === "interrupted" ? "minutesListenerLost"
-    : !page.lines.length ? "minutesWaiting" : undefined;
+    : !page.lines.length && !partial ? "minutesWaiting" : undefined;
   const navigate = (next?: typeof cursor) => {
     follow.current = !next || !!next.beforeSeq;
     setHistory(false);
@@ -140,13 +170,16 @@ function Transcript({ theme, agentId, id, meeting, close }: {
   const followLatest = () => { if (follow.current) scroll.current?.scrollToEnd({ animated: false }); };
   return <Modal open title={t(state === "done" ? "minutesTranscript" : "minutesLiveTitle")} onOpenChange={open => { if (!open) close(); }}>
     <Modal.Content scrollable={false} contentContainerStyle={{ padding: 16 }}>
-      {notice && <Muted theme={theme}>{t(notice)}</Muted>}
+      {notice === "minutesStopping" ? <MeetingProgress theme={theme} label={t(notice)} />
+        : meeting && recognizing(meeting) && page && (!notice || notice === "minutesWaiting")
+        ? <MeetingProgress theme={theme} label={t("meetingRecognizing")} />
+        : notice && <Muted theme={theme}>{t(notice)}</Muted>}
       {!!meeting?.citations?.length && meeting.transcriptAvailable &&
         <SelectField theme={theme} label={t("meetingCitations")} placeholder={t("minutesLatest")}
           value={cursor && !cursor.beforeSeq ? String(cursor.afterSeq + 1) : ""}
           choices={meeting.citations.map(({ seq, elapsedMs, label }) => ({ value: String(seq), label: clock(elapsedMs) + " · " + label }))}
           onChange={seq => navigate({ afterSeq: Number(seq) - 1 })} />}
-      {!edit && page && (page.hasEarlier || cursor) && <View style={wrapRow}>
+      {page && (page.hasEarlier || cursor) && <View style={wrapRow}>
         {page.hasEarlier && <Button theme={theme} quiet label={t("minutesEarlier")}
           onPress={() => navigate({ afterSeq: 0, beforeSeq: page.lines[0].seq })} />}
         {cursor && page.hasMore && <Button theme={theme} quiet label={t("minutesLater")}
@@ -154,37 +187,28 @@ function Transcript({ theme, agentId, id, meeting, close }: {
         {cursor && <Button theme={theme} quiet label={t("minutesLatest")} onPress={() => navigate()} />}
       </View>}
       <ScrollView key={JSON.stringify(cursor)} ref={scroll} testID="minutes-transcript" style={{ flex: 1 }} contentContainerStyle={{ gap: 10 }}
-        scrollEventThrottle={100} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-          follow.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 24;
+        scrollEventThrottle={16} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+          follow.current = contentSize.height - layoutMeasurement.height - contentOffset.y <= 1;
+          if (follow.current && history && !cursor) void query.refetch();
           setHistory(!follow.current);
         }}
         onLayout={followLatest} onContentSizeChange={followLatest}>
-        {page?.lines.map(line => <View key={line.seq} style={{ ...row, alignItems: "flex-start" }}>
-          <Muted theme={theme}>{clock(line.elapsedMs)}</Muted>
-          <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
-            {edit?.seq === line.seq ? <>
-              <Muted theme={theme}>{t("meetingOriginal", { text: line.original ?? line.text })}</Muted>
-              {meeting?.glossary && <Muted theme={theme}>{meeting.glossary}</Muted>}
-              <Field theme={theme} multiline autoFocus maxLength={1000} label={t("meetingCorrection")}
-                value={edit.text} editable={!correction.isPending} onChangeText={text => setEdit({ seq: line.seq, text })} />
-              {correction.isError && <Status theme={theme} text={t("meetingCorrectionFailed")} />}
-              <View style={footer}>
-                <Button theme={theme} quiet label={t("cancel")} disabled={correction.isPending} onPress={() => setEdit(undefined)} />
-                <Button theme={theme} primary label={t("save")} busy={correction.isPending}
-                  disabled={!edit.text.trim() || /[\r\n]/u.test(edit.text)} onPress={() => correction.mutate(edit)} />
-              </View>
-            </> : <>
-              <ModalText theme={theme} wrap>{line.source && t(line.source === "mic" ? "meetingMic" : "meetingSystem") + " · "}{line.text}</ModalText>
-              {line.original && <Muted theme={theme}>{t("meetingOriginal", { text: line.original })}</Muted>}
-            </>}
-          </View>
-          {!edit && meeting?.local && (state === "active" || state === "paused") && line.text.length <= 1000 &&
-            <Button theme={theme} quiet iconOnly icon="Pencil" label={t("meetingCorrection") + " " + clock(line.elapsedMs)}
-              onPress={() => { correction.reset(); setEdit({ seq: line.seq, text: line.text }); }} />}
-        </View>)}
+        {page?.lines.map(line => <TranscriptLine key={line.seq} theme={theme} line={line} />)}
+        {partial && <TranscriptLine theme={theme} line={partial} draft />}
       </ScrollView>
     </Modal.Content>
   </Modal>;
+}
+
+// A frame isolates wheel events from the chat. Shadow DOM isolates only the styles.
+function WebRecap({ html }: { html: string }) {
+  const element = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const host = element.current!;
+    const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
+    root.innerHTML = html;
+  }, [html]);
+  return <div data-meeting-document="" ref={element} />;
 }
 
 function RecapContent({ theme, data, listener, reconnect }: {
@@ -195,18 +219,23 @@ function RecapContent({ theme, data, listener, reconnect }: {
   const [failed, setFailed] = useState(false);
   const { notes } = data;
   const copy = meetingOutputCopy(data.output, locale, notes?.title);
+  const inline = Platform.OS === "web" && typeof HTMLElement !== "undefined" &&
+    typeof HTMLElement.prototype.attachShadow === "function" && globalThis.CSS?.supports("container-type", "inline-size");
+  const html = notes && (inline || HtmlFrame) && !failed
+    ? meetingDocument(notes, data, fontSize, theme.colors, copy, luminance(theme.colors.surface0) < 0.5, inline)
+    : undefined;
   const times = data.times?.map(clock) ?? [];
   let index = 0;
   return <FormCard theme={theme} icon="CircleCheck" title={notes?.title ?? copy.excerpts} testID="minutes-recap"
     headingAction={<Muted theme={theme}>{copy.done} · {clock(data.elapsedMs)}</Muted>}>
     {data.availableFrom && <Muted theme={theme}>{t("minutesStorage", { seq: data.availableFrom })}</Muted>}
     {data.pauses.map(({ from, to }) => <Muted key={from} theme={theme}>{copy.paused} {clock(from)}–{clock(to)}</Muted>)}
-    {data.gap && <Muted theme={theme}>{gapText(t, copy, data.gaps)}</Muted>}
+    {data.gap && <GapNotice theme={theme} copy={copy} gaps={data.gaps} />}
     {data.fallback && <Muted theme={theme}>{t("minutesFallback")}</Muted>}
     {data.titleSyncFailed && <Status theme={theme} text={t("minutesTitleFailed")} />}
     {data.originalMissing && <Status theme={theme} text={t("minutesOriginalMissing")} />}
-    {notes ? HtmlFrame && !failed ?
-      <HtmlFrame html={meetingDocument(notes, data, fontSize, theme.colors, copy, luminance(theme.colors.surface0) < 0.5)}
+    {notes ? html && inline ? <WebRecap html={html} /> : html && HtmlFrame ?
+      <HtmlFrame html={html}
         autoHeight={{ max: 100_000 }} csp={{ resourceDomains: [], connectDomains: [] }}
         onError={() => setFailed(true)} /> :
       <>
@@ -227,7 +256,7 @@ function RecapContent({ theme, data, listener, reconnect }: {
         <Status theme={theme} text={t(reconnect ? "minutesListenerLost" : "minutesExpired")} />
         {reconnect && <Button theme={theme} label={t("minutesResumeNotes")} onPress={reconnect} />}
       </View> :
-      listener && <Muted theme={theme}>{t(listener === "finished" ? "minutesTailRead" : "minutesTail")}</Muted>}
+      listener && <MeetingProgress theme={theme} label={t(listener === "finished" ? "minutesTailRead" : "minutesTail")} />}
   </FormCard>;
 }
 
@@ -261,7 +290,9 @@ export function MeetingCard(props: PluginTimelineItemProps<{ id: string }>) {
     onSuccess: (meeting) => { cache.setQueryData(key, meeting); },
     onSettled: () => { void cache.invalidateQueries({ queryKey: key }); },
   });
-  const meeting = query.data;
+  const stopping = control.isPending && control.variables.version === query.data?.version &&
+    ["pause", "end", "retryStop"].includes(control.variables.action);
+  const meeting = stopping && query.data ? { ...query.data, state: "stopping" as const } : query.data;
   const viewer = showTranscript && <Transcript key={meeting?.state === "done" ? "final" : "live"} theme={theme} agentId={agentId} id={data.id} meeting={meeting} close={() => setShowTranscript(false)} />;
   if (meeting?.state === "done") return !meeting.recap || (meeting.published && !meeting.transcriptAvailable) ? (viewer || null) :
     <UiMetrics compact={layout.compact || layout.platform !== "web"}>
@@ -296,7 +327,6 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
 }) {
   const { t, locale } = useTranslation(messages);
   const { narrow, onLayout } = useFieldLayout();
-  const [glossary, setGlossary] = useState(meeting.glossary ?? "");
   const [title, setTitle] = useState(meeting.title ?? "");
   const [date] = useState(() => new Date());
   const [environment, setEnvironment] = useState(meeting.environment);
@@ -349,8 +379,6 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
         {!meeting.local && meeting.model && <Muted theme={theme}>{t("minutesModelName")} · {meeting.model}</Muted>}
         {!meeting.local && <MinutesLanguageFields theme={theme} value={meeting.language} disabled={busy}
           onChange={(language) => submit({ action: "language", language })} />}
-        {meeting.local && <Field theme={theme} label={t("meetingGlossary")} placeholder={t("meetingExamples")}
-          maxLength={320} value={glossary} onChangeText={setGlossary} />}
         <ModalText theme={theme} strong>{t("minutesBotMode", { name: meeting.name })}</ModalText>
         {modeOptions}
         <View style={wrapRow}><ModalText theme={theme} strong>{t("minutesDevice")}</ModalText>
@@ -362,7 +390,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
       <View style={footer}>
         <Button theme={theme} quiet label={t("cancel")} disabled={busy} onPress={() => submit({ action: "cancel" })} />
         <Button theme={primaryTheme(theme)} primary label={t("minutesStart")} busy={busy}
-          onPress={() => { setReselect(false); submit({ action: "start", glossary: glossary.trim() || undefined, title: title.trim() || undefined, defaultTitle, environment, mode, language: meeting.local ? undefined : meeting.language }); }} />
+          onPress={() => { setReselect(false); submit({ action: "start", title: title.trim() || undefined, defaultTitle, environment, mode, language: meeting.local ? undefined : meeting.language }); }} />
       </View>
     </FormCard>
   </View>;
@@ -407,13 +435,14 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
   }
 
   if (state === "processing") return <FormCard theme={theme} icon="Clock" title={meeting.title ?? t("minutesProcessing")}>
-    <Muted theme={theme}>{t("minutesProcessing")}</Muted>
+    <MeetingProgress theme={theme} label={t("minutesProcessing")} />
     <Button theme={theme} quiet label={t("minutesTranscript")} onPress={onTranscript} />
   </FormCard>;
 
   if (state === "stopping" || state === "stopFailed") return <FormCard theme={theme} testID="minutes-meeting"
     icon={state === "stopping" ? "Clock" : "CircleAlert"} title={t(state === "stopping" ? "minutesStopping" : "minutesStopFailed")}>
-    <ModalText theme={theme} wrap>{state === "stopping" ? t("minutesStopCheck") : t("minutesStillRecording", { host: meeting.host }) + demo}</ModalText>
+    {state === "stopping" ? <MeetingProgress theme={theme} label={t("minutesStopCheck")} />
+      : <ModalText theme={theme} wrap>{t("minutesStillRecording", { host: meeting.host }) + demo}</ModalText>}
     {inspect && <Muted theme={theme}>{t("minutesInspectHint", { host: meeting.host })}</Muted>}
     {state === "stopFailed" && meeting.stopRetries > 0 && <Muted theme={theme}>{t("minutesStopRetryFailed")}</Muted>}
     {error}
@@ -428,7 +457,10 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
     title={t(blocked ? "minutesCannotContinue" : "minutesChecking")}
     headingAction={<Muted theme={theme}>{t(blocked || meeting.resuming ? "minutesStopped" : "minutesNotRecording")}</Muted>}>
     <Muted theme={theme}>{meeting.host}{!blocked && " · " + device}{demo}</Muted>
-    <ModalText theme={theme} wrap>{blocked && hint ? hint : t("minutesCheckHint")}</ModalText>
+    <View style={row}>
+      {!blocked && <ActivityIndicator size={16} color={theme.colors.accent} accessibilityLabel={t("minutesChecking")} />}
+      <ModalText theme={theme} wrap>{blocked && hint ? hint : t("minutesCheckHint")}</ModalText>
+    </View>
     {error}
     <View style={footer}>
       {blocked && <Button theme={primaryTheme(theme)} primary label={t("minutesRecheck")} busy={busy} onPress={() => submit({ action: "resume" })} />}
@@ -455,6 +487,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
         <Pressable accessibilityRole="link" onPress={onTranscript} hitSlop={4}>
           <ModalText theme={theme} color={theme.colors.accent}>{t("minutesViewLive")}</ModalText>
         </Pressable>
+        {recognizing(meeting) && <MeetingProgress theme={theme} label={t("meetingRecognizing")} />}
         {meeting.listener === "starting" && <Muted theme={theme}>{t("minutesListenerStarting")}</Muted>}
         {meeting.listener === "interrupted" && <Status theme={theme} text={t(recording ? "minutesListenerRecording" : "minutesListenerLost")} />}
         {meeting.canReconnect && <Button theme={theme} quiet label={t("minutesReconnect")} disabled={busy}
@@ -465,7 +498,7 @@ function MeetingControls({ theme, meeting, busy, failed, send, onTranscript }: {
       {meeting.originalMissing && <Status theme={theme} text={t("minutesOriginalMissing")} />}
       {meeting.availableFrom && <Muted theme={theme}>{t("minutesStorage", { seq: meeting.availableFrom })}</Muted>}
       {recording && meeting.remoteMissing && <ModalText theme={theme} wrap>{t("minutesSilent")}</ModalText>}
-      {meeting.gap && <ModalText theme={theme} wrap>{gapText(t, copy, meeting.gaps)}</ModalText>}
+      {meeting.gap && <GapNotice theme={theme} copy={copy} gaps={meeting.gaps} />}
       {error}
       <View style={footer}>
         <Button theme={theme} quiet minTouchHeight={44} label={t(lost ? "minutesRecover" : paused ? "minutesResume" : "minutesPause")} busy={busy}

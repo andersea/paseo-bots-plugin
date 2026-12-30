@@ -62,12 +62,27 @@ final class Frames {
         }
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)) + 128
         guard let converter, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
-        var supplied = false
+        // A tap can exceed the converter’s input request. Supply the rest within this timestamp.
+        var offset: AVAudioFrameCount = 0
         var error: NSError?
-        converter.convert(to: buffer, error: &error) { _, status in
-            status.pointee = supplied ? .noDataNow : .haveData
-            defer { supplied = true }
-            return supplied ? nil : input
+        converter.convert(to: buffer, error: &error) { requested, status in
+            let count = min(requested, input.frameLength - offset)
+            guard count > 0 else {
+                status.pointee = .noDataNow
+                return nil
+            }
+            status.pointee = .haveData
+            defer { offset += count }
+            if count == input.frameLength { return input }
+            guard let part = AVAudioPCMBuffer(pcmFormat: input.format, frameCapacity: count) else { return nil }
+            part.frameLength = count
+            let stride = Int(input.format.streamDescription.pointee.mBytesPerFrame)
+            let sources = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+            let destinations = UnsafeMutableAudioBufferListPointer(part.mutableAudioBufferList)
+            for (src, dst) in zip(sources, destinations) {
+                memcpy(dst.mData!, src.mData!.advanced(by: Int(offset) * stride), Int(count) * stride)
+            }
+            return part
         }
         guard error == nil, buffer.frameLength > 0, let samples = buffer.int16ChannelData else { return }
         let data = Data(bytes: samples[0], count: Int(buffer.frameLength) * 2)

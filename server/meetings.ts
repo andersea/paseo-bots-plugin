@@ -16,6 +16,8 @@ type Processed = {
 export type MeetingSegment = {
   started?: number;
   audio?(): MeetingSnapshot["audio"];
+  partial?(): { text: string; source: "mic" | "system"; offsetMs: number } | undefined;
+  onChange?(listener: (final: boolean) => void): void;
   gaps?(): NonNullable<MeetingSnapshot["gaps"]>;
   model?: string;
   processed?(signal: AbortSignal): Promise<Processed | undefined>;
@@ -45,7 +47,10 @@ export class UnconfirmedStop extends Error {
 }
 
 type DraftOptions = Pick<MeetingSnapshot, "environment" | "mode" | "title">;
+type Notify = (messageId: string, reason: "called" | "batch" | "recap") => Promise<void>;
 type Run = {
+  watchers?: Set<() => void>;
+  follow?: { notify: Notify; modeStart: number; since?: number; mention?: number; until?: number; delivered?: boolean };
   controller: AbortController;
   autoTitle?: boolean;
   parts: { segment: number; start: number; end: number; result: Promise<Processed | undefined> }[];
@@ -82,6 +87,10 @@ type Run = {
 };
 
 
+function spokenName(text: string) {
+  return text.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, "");
+}
+
 function clean(text: string) {
   return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, "");
 }
@@ -98,7 +107,9 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
   const tailMs = options.tailMs ?? 5 * 60_000;
 
   async function closeLogs(run: Run) {
+    run.follow = undefined;
     run.controller.abort();
+    run.watchers?.clear();
     run.view.citations = undefined;
     run.view.glossary = undefined;
     run.parts = [];
@@ -111,7 +122,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
   }
 
   function visible(run: Run): MeetingSnapshot {
-    if (run.lastRead !== undefined && !run.reading && Date.now() - run.lastRead > 75_000 &&
+    if (run.lastRead !== undefined && !run.reading && !run.follow?.delivered && Date.now() - run.lastRead > 75_000 &&
         (run.view.listener === "starting" || run.view.listener === "listening")) void finish(run, "interrupted");
     return { ...run.view, audio: run.segment?.audio?.(), transcriptAvailable: !!run.finalLog && !run.expired && !run.revoked, device: run.view.state === "active" ? run.segment?.device : undefined,
       resuming: run.view.state === "checking" && run.pausedAt !== undefined,
@@ -121,8 +132,20 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       elapsedMs: run.started === undefined ? 0 : (run.ended ?? run.pausedAt ?? Date.now()) - run.started };
   }
 
+  function watch(owner: MeetingOwner, id: string, listener: () => void) {
+    const run = owned(owner, id);
+    if (!run || run.revoked || run.expired || run.controller.signal.aborted) return;
+    (run.watchers ??= new Set()).add(listener);
+    return () => run.watchers?.delete(listener);
+  }
+
+  function notifyTranscript(run: Run) {
+    if (!run.revoked) run.watchers?.forEach(listener => listener());
+  }
+
   function transition(run: Run, state: MeetingSnapshot["state"], issue?: MeetingSnapshot["issue"]) {
     run.view = { ...run.view, state, issue, version: run.view.version + 1 };
+    notifyTranscript(run);
     run.wake?.();
   }
 
@@ -158,10 +181,6 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (!run || disposed || run.revoked || run.view.published || (reconnect ? run.connection !== revision || !visible(run).canReconnect :
         run !== active || run.view.state !== "active" || run.view.listener)) return;
     if (reconnect) run.view.version++;
-    run.request = randomUUID();
-    run.turnId = undefined;
-    run.view.listener = "starting";
-    run.lastRead = Date.now();
     if (run.offeredSeq !== run.confirmedSeq) {
       run.offeredSeq = run.confirmedSeq;
       run.originalSeq = undefined;
@@ -172,7 +191,48 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       run.originalRead = 0;
       run.skillReady = false;
     }
-    return { messageId: run.request };
+    return { messageId: requestTurn(run) };
+  }
+
+  function requestTurn(run: Run) {
+    if (run.follow) {
+      run.follow.delivered = false;
+      run.follow.until = run.log.count;
+      run.follow.since = run.follow.mention = undefined;
+    }
+    run.request = randomUUID();
+    run.turnId = undefined;
+    run.view.listener = "starting";
+    run.lastRead = run.follow ? undefined : Date.now();
+    return run.request;
+  }
+
+  function follow(owner: MeetingOwner, id: string, notify: Notify) {
+    const run = owned(owner, id);
+    if (!driver.local || !run || run !== active || run.revoked || run.follow || run.view.state !== "active") return;
+    run.follow = { notify, modeStart: 0 };
+  }
+
+  function dispatch(run: Run) {
+    const follow = run.follow;
+    if (!follow || disposed || run.revoked || run.expired || run.view.published || run.request || run.turnId || run.reading) return;
+    const recap = run.view.state === "done";
+    if (recap) {
+      if (!run.view.recap?.hasText) return;
+      run.originalSeq = 0;
+    } else {
+      if (run.view.state !== "active" || run.view.listener === "interrupted" || run.log.count <= run.confirmedSeq) return;
+      run.confirmedSeq = Math.max(run.confirmedSeq, follow.modeStart);
+      if (run.view.mode === "called") {
+        if (!follow.mention) return;
+        run.confirmedSeq = Math.max(run.confirmedSeq, follow.mention - 6);
+      } else if (run.log.count - run.confirmedSeq < 12 &&
+          (follow.since === undefined || Date.now() - follow.since < 60_000)) return;
+      run.offeredSeq = run.confirmedSeq;
+    }
+    const messageId = requestTurn(run);
+    void follow.notify(messageId, recap ? "recap" : run.view.mode === "called" ? "called" : "batch")
+      .catch(() => launchFailed(run.owner, run.view.id, messageId));
   }
 
   function pending(agentId: string) {
@@ -189,6 +249,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       }
       claimedTurns.add(key);
       run.turnId = turnId;
+      if (run.follow) run.lastRead = Date.now();
       return;
     }
   }
@@ -217,12 +278,23 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     run.expiry.unref();
   }
 
-  function turnEnded(agentId: string, turnId: string | null) {
+  function turnEnded(agentId: string, turnId: string | null, completed = true) {
     if (!turnId) return;
     claimedTurns.delete(JSON.stringify([agentId, turnId]));
     for (const run of runs.values()) {
-      if (run.owner.agentId === agentId && run.turnId === turnId && !run.view.published &&
-          !(run.view.listener === "finished" && !run.originalRead)) void finish(run, "interrupted");
+      if (run.owner.agentId !== agentId || run.turnId !== turnId || run.view.published ||
+          (run.view.listener === "finished" && !run.originalRead)) continue;
+      if (run.follow?.delivered && completed) {
+        run.confirmedSeq = run.offeredSeq;
+        run.request = undefined;
+        run.turnId = undefined;
+        run.view.listener = undefined;
+        run.follow.delivered = false;
+        run.follow.until = undefined;
+        dispatch(run);
+      } else {
+        void finish(run, "interrupted");
+      }
     }
   }
 
@@ -237,6 +309,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       const start = [...runs.values()].find(run => run.owner.agentId === owner.agentId &&
         run.owner.botId === owner.botId && run.turnId === owner.turnId && run.view.listener === "starting");
       if (!start) return;
+      if (start.follow && start.view.state === "done") start.originalSeq = 0;
       id = start.view.id;
       phase = start.originalSeq === undefined ? "live" : "original";
       afterSeq = start.originalSeq ?? start.confirmedSeq;
@@ -244,7 +317,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (id === undefined || afterSeq === undefined) return;
     phase ??= "live";
     const run = owned(owner, id);
-    if (!run || run.reading || !run.view.listener || run.connection !== connection ||
+    if (!run || run.reading || run.follow?.delivered || !run.view.listener || run.connection !== connection ||
         visible(run).listener === "interrupted" ||
         !run.turnId || run.turnId !== owner.turnId || (phase === "original"
           ? run.view.state !== "done" || afterSeq !== run.originalSeq
@@ -261,7 +334,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     run.reading = true;
     run.view.listener = "listening";
     try {
-      if (run.log.count === afterSeq && run.view.state !== "done") {
+      if (!run.follow && run.log.count === afterSeq && run.view.state !== "done") {
         await new Promise<void>(resolve => {
           const wake = () => {
             clearTimeout(timeout);
@@ -275,7 +348,8 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         });
       }
       const log = phase === "original" ? run.finalLog ?? run.log : run.log;
-      const rows = valid() ? await log.page(afterSeq, 50, undefined, phase === "original") : [];
+      const until = phase === "live" ? run.follow?.until : undefined;
+      const rows = valid() ? await log.page(afterSeq, Math.min(50, (until ?? log.count) - afterSeq), undefined, phase === "original") : [];
       if (!valid() || !await verify() || !valid()) {
         await finish(run, "interrupted");
         return;
@@ -286,13 +360,14 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         gaps, pauses: recap?.pauses, elapsedMs: recap?.elapsedMs };
       if (state === "done") resetTailExpiry(run);
       const nextSeq = rows.at(-1)?.seq ?? afterSeq;
-      const hasMore = log.count > nextSeq;
+      const hasMore = (until ?? log.count) > nextSeq;
       if (phase === "live") {
         const reread = state === "done" && !hasMore;
         run.offeredSeq = nextSeq;
         if (reread) run.originalSeq = 0;
+        else if (run.follow && !hasMore) run.follow.delivered = true;
         const lines = rows.map(({ seq, segment, line, elapsedMs, text, source }) => ({ seq, segment, line, elapsedMs, text, ...(source && { source }) }));
-        return { ...common, lines, nextSeq: reread ? 0 : nextSeq, hasMore, final: false,
+        return { ...common, lines, batchComplete: run.follow?.delivered, nextSeq: reread ? 0 : nextSeq, hasMore, final: false,
           nextPhase: reread ? "original" : "live" };
       }
       const lines = rows.flatMap(({ seq, segment, elapsedMs, native, original, text }) =>
@@ -397,8 +472,24 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         ...(item.source && { source: item.source }), native: item.native });
       if (!item.native) run.view.originalMissing = true;
     }
+    const previous = run.log.last;
     await run.log.append(batch);
     if (!batch.length) return;
+    notifyTranscript(run);
+    if (run.follow) {
+      run.follow.since ??= Date.now();
+      if (run.view.mode === "called") {
+        const name = spokenName(run.view.name);
+        for (const [index, row] of batch.entries()) {
+          if (!name || run.follow.mention) break;
+          const prior = batch[index - 1] ?? previous;
+          const adjacent = prior && prior.seq > run.follow.modeStart && prior.segment === row.segment &&
+            prior.source === row.source && prior.line + 1 === row.line && row.elapsedMs - prior.elapsedMs <= 5500;
+          const prefix = adjacent && name.length > 1 ? spokenName(prior.text).slice(1 - name.length) : "";
+          if ((prefix + spokenName(row.text)).includes(name)) run.follow.mention = row.seq;
+        }
+      }
+    }
     run.wake?.();
   }
 
@@ -475,8 +566,9 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     }
     active = undefined;
     transition(run, goal === "end" ? "done" : "cancelled");
-    if (goal === "end" && !run.revoked && (run.view.listener || run.finalLog)) {
+    if (goal === "end" && !run.revoked && (run.view.listener || run.finalLog || (run.follow && run.log.count))) {
       resetTailExpiry(run);
+      dispatch(run);
     } else await closeLogs(run);
     if (run.revoked) runs.delete(run.view.id);
   }
@@ -560,6 +652,18 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       run.segmentNumber++;
       run.segmentStart = now;
       run.cursor = 0;
+      const segment = run.segment;
+      segment.onChange?.(final => {
+        if (run.revoked || run.segment !== segment || run.view.state !== "active") return;
+        if (!final) return notifyTranscript(run);
+        void queue(async () => {
+          if (run.revoked || run.segment !== segment || run.view.state !== "active") return;
+          const count = run.log.count;
+          await read(run);
+          if (run.log.count === count) notifyTranscript(run);
+          dispatch(run);
+        }).catch(() => missing(run));
+      });
       transition(run, "active");
       ensurePoll();
     } catch (error) {
@@ -595,6 +699,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         if (run.revoked || run.view.state !== "active") return;
         try {
           await read(run);
+          dispatch(run);
         } catch (error) {
           missing(run);
           if (error instanceof Error && error.message === "source") {
@@ -657,6 +762,10 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           break;
         case "mode":
           if (state === "active" || state === "paused" || state === "interrupted") {
+            if (run.follow && run.view.mode !== control.mode) {
+              run.follow.modeStart = run.log.count;
+              run.follow.mention = run.follow.since = undefined;
+            }
             run.view.mode = control.mode;
             transition(run, state, run.view.issue);
           }
@@ -708,7 +817,10 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     const lines = await log.page(afterSeq, Math.min(100, limit), beforeSeq);
     if (run.revoked || run.expired) return;
     const nextSeq = lines.at(-1)?.seq ?? afterSeq;
-    return { lines: lines.map(({ native: _, ...line }) => line), nextSeq, hasMore: log.count > nextSeq, hasEarlier: (lines[0]?.seq ?? 1) > log.availableFrom,
+    const draft = run.view.state === "active" && nextSeq === log.count ? run.segment?.partial?.() : undefined;
+    const partial = draft && { source: draft.source, text: clean(draft.text),
+      elapsedMs: Math.max(0, run.segmentStart - run.started! + draft.offsetMs) };
+    return { partial, lines: lines.map(({ native: _, ...line }) => line), nextSeq, hasMore: log.count > nextSeq, hasEarlier: (lines[0]?.seq ?? 1) > log.availableFrom,
       gap: run.view.gap, gaps: run.view.gaps };
   }
 
@@ -739,5 +851,5 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (active?.segment) throw new Error("Meeting stop unconfirmed. Check the recording host.");
   }
 
-  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, status, act, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
+  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
 }
