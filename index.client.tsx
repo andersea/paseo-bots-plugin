@@ -1,4 +1,4 @@
-import { MeetingCard, MeetingRecapCard } from "./client/meetings";
+import { registerMeetingConsole, MeetingCard, MeetingRecapCard } from "./client/meetings";
 import { meetingCard, meetingCardKind, meetingRecap, meetingRecapKind } from "./shared/meetings";
 import { DraftStarters } from "./client/draft-starters";
 import { StarterChat } from "./client/starter-chat";
@@ -119,7 +119,9 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeMail = cachedCard(MAIL_CARD_KIND, mailCard, MailCard);
   const removeConnect = cachedCard(connectCardKind, connectCard, ConnectCard);
-  const removeMeeting = cachedCard(meetingCardKind, meetingCard, MeetingCard);
+  const removeConsole = registerMeetingConsole(client, cache);
+  const removeMeeting = cachedCard(meetingCardKind, meetingCard, props =>
+    <MeetingCard {...props} consoleEnabled={!!removeConsole} />);
   const removeMeetingRecap = client.addTimelineRenderer({
     kind: meetingRecapKind, version: 1, schema: meetingRecap, Component: MeetingRecapCard,
   });
@@ -143,5 +145,5 @@ export default function contribute(client: PluginClientContext) {
   const removeMailTimeline = client.addTimelineTransformer?.(mailConnectionTimeline);
   const removeMcpTimeline = client.addTimelineTransformer?.(privateMcpTimeline);
   const removeMcpAuth = cachedCard(privateMcpAuthKind, privateMcpAuth, PrivateMcpAuthNotice);
-  return () => { removeStarters(); removeTeamRow(); removeSettingsNavigation?.(); removeShortcuts?.(); removeMcpTimeline?.(); removeMcpAuth(); removeMailTimeline?.(); removeDelegationTimeline?.(); removeDelegationStarted(); removeDelegation?.(); removeDelegationSource?.(); reviews.dispose(); removeReview(); removeObsidianReview(); removeMeeting(); removeMeetingRecap(); removeConnect(); removeMail(); removeSidebar(); removeSettings(); removeNavigation(); removeResult(); disconnect(); };
+  return () => { removeStarters(); removeTeamRow(); removeSettingsNavigation?.(); removeShortcuts?.(); removeMcpTimeline?.(); removeMcpAuth(); removeMailTimeline?.(); removeDelegationTimeline?.(); removeDelegationStarted(); removeDelegation?.(); removeDelegationSource?.(); reviews.dispose(); removeReview(); removeObsidianReview(); removeConsole?.(); removeMeeting(); removeMeetingRecap(); removeConnect(); removeMail(); removeSidebar(); removeSettings(); removeNavigation(); removeResult(); disconnect(); };
 }

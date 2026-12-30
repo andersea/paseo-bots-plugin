@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.paseobots.meeting-capture</string>
+    <key>CFBundleName</key>
+    <string>Paseo Bots Meetings</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Transcribe your confirmed meeting on this Mac using its default microphone.</string>
+</dict>
+</plist>

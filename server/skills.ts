@@ -3,7 +3,7 @@ import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, wri
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import { parseDocument } from "yaml";
+import { parseDocument } from "#server-dependencies";
 import type { Skill, SkillManagementChange, SkillManagementReview } from "../shared/bots";
 import { skillFrontMatter } from "../shared/skill-markdown.ts";
 import { isWindowsDeviceName } from "./windows-filenames.ts";

@@ -5,12 +5,10 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { DaemonClient, createHostClient, WebSocket } from "#server-dependencies";
 import type { WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
-import { createHostClient } from "@getpaseo/client/node";
 import { execCommand } from "@getpaseo/plugin/server";
 import { validateCronExpression } from "@getpaseo/protocol/schedule/cron-expression";
-import { WebSocket } from "ws";
 import type { Task, TaskAgent, TaskChange, TaskChangeReview, TaskPermissions } from "../shared/bots";
 
 type Client = ReturnType<typeof createHostClient>;

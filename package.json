@@ -16,7 +16,18 @@
     "shared/",
     "assets/"
   ],
+  "imports": {
+    "#client-dependencies": {
+      "node": "./client/dependencies.ts",
+      "default": "./client/dependencies.js"
+    },
+    "#server-dependencies": {
+      "module": "./server/dependencies.js",
+      "default": "./server/dependencies.ts"
+    }
+  },
   "scripts": {
+    "prepare": "node server/prebuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.mjs"
   },
@@ -45,13 +56,13 @@
     "@jsquash/webp": "1.5.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "diff": "^9.0.0",
+    "esbuild": "0.25.12",
     "fflate": "0.8.3",
     "html-to-text": "^10.0.1",
     "imapflow": "^2.12.2",
     "libqp": "3.0.2",
     "mcp-icloud": "2.1.4",
     "nodemailer": "^10.6.4",
-    "opencc-js": "1.4.2",
     "pngjs": "7.0.0",
     "proxy-from-env": "^2.1.0",
     "react-dom": "^19.1.0",

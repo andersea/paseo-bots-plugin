@@ -47,7 +47,7 @@ export const connectLocale = z.enum(["en", "zh"]);
 export type ConnectLocale = z.infer<typeof connectLocale>;
 
 const waiting = z.object({ kind: z.literal("waiting"), url: z.url(), saved: z.boolean().optional() });
-export const connectSettingsApps = connectAppIds.filter((id) => id !== "notion");
+export const connectSettingsApps = connectAppIds.filter((id) => id !== "notion" && id !== "minutes");
 export const currentConnectApp = (id: ConnectApp) => id === "notion" ? "composio" : id;
 
 const errors = ["timed_out", "reauthorize", "cancelled", "failed", "permission", "proxy_failed"] as const;

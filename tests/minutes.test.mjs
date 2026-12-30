@@ -359,7 +359,49 @@ test("verified final lines are included without waking another analysis batch", 
   await meetings.dispose();
 });
 
-test("bot_connect only proposes for its own ordinary chat and capture waits for the card RPC", async (t) => {
+test("a local replay posts one timestamped recap in the owning chat without launching an Agent", async t => {
+  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
+  const meetings = createMeetings({ local: true, simulated: true, start: async () => ({
+    read: async () => [], stop: async () => true,
+    readFinal: async () => [{ line: 1, offsetMs: 1400, source: "mic", text: "周五再确认" }],
+  }) });
+  t.after(() => meetings.dispose());
+  const handlers = new Map();
+  const cards = [];
+  let unavailable = true;
+  const paseo = { agents: { ref: agentId => ({
+    timeline: { append: async item => {
+      if (item.kind === "bot-minutes-recap" && unavailable) throw Error("timeline unavailable");
+      cards.push({ agentId, item });
+    } },
+    send: () => assert.fail("replay must not send any speech to an Agent"),
+  }) } };
+  registerMeetingAgent({ handle: ({ name }, fn) => handlers.set(name, fn) }, meetings,
+    Promise.resolve({}), async (_, id) => id === alice.agentId ? alice : bob, true);
+  const rpc = handlers.get("bot-minutes-meeting");
+  const { meeting: draft } = await rpc({ agentId: alice.agentId, replayDraft: true }, { paseo });
+  const act = (control, owner = alice) => rpc({ agentId: owner.agentId, id: draft.id, control, locale: "zh" }, { paseo });
+  const { meeting } = await act({ action: "start", environment: "offline", mode: "listen", version: 0 });
+  const end = { action: "end", version: meeting.version };
+  assert.deepEqual(await act(end, bob), {});
+  await assert.rejects(act(end), /timeline unavailable/);
+  unavailable = false;
+  const { meeting: stopped } = await act(undefined);
+  assert.equal(stopped.published, false);
+  const retry = { action: "end", version: stopped.version };
+  assert.equal((await act(retry)).meeting.published, true);
+  await act(retry);
+  const notes = cards.filter(c => c.item.kind === "bot-minutes-recap");
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].agentId, alice.agentId);
+  assert.equal(notes[0].item.data.notes.topics[0].items[0].text, "周五再确认");
+  assert.deepEqual(notes[0].item.data.times, [1400]);
+  assert.equal(notes[0].item.data.replay, true);
+  assert.deepEqual(notes[0].item.data.replaySources, ["mic"]);
+  assert.match(notes[0].item.data.notes.title, /示例/);
+});
+
+test("meeting controls are scoped to the owning chat and capture waits for explicit confirmation", async (t) => {
   const { registerConnectAgent } = await import("../server/connect-agent.ts");
   const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
   const { randomUUID } = await import("node:crypto");
@@ -398,6 +440,21 @@ test("bot_connect only proposes for its own ordinary chat and capture waits for 
   assert.equal(cards.length, 1);
   assert.equal(cards[0].id, alice.agentId);
   const { id } = cards[0].item.data;
+  const watch = handlers.get("bot-meeting-console");
+  const abort = new AbortController();
+  const notices = [];
+  const listen = agentId => watch({ agentId }, { paseo, signal: abort.signal,
+    push: async event => { notices.push([agentId, event.id]); } });
+  const watching = [listen(alice.agentId), listen(bob.agentId)];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notices.filter(([, value]) => value), [[alice.agentId, id]]);
+  await agent.propose(paseo, alice.agentId);
+  assert.deepEqual(notices.at(-1), [alice.agentId, id]);
+  abort.abort();
+  await Promise.all(watching);
+  const delivered = notices.length;
+  await agent.propose(paseo, alice.agentId);
+  assert.equal(notices.length, delivered);
   const rpc = handlers.get("bot-minutes-meeting");
   assert.deepEqual(await rpc({ id, agentId: bob.agentId }, { paseo }), {});
   const { meeting } = await rpc({ id, agentId: alice.agentId }, { paseo });
@@ -658,11 +715,10 @@ test("native event pages reject absent identity, a changed status and historic s
   assert.equal(rows.length, 68);
   assert.equal(rows[31].line, 32);
   assert.equal(rows[32].line, 34);
-  assert.ok(rows.every(item => item.text === "会议"));
+  assert.ok(rows.every(item => item.text === "會議"));
   await put("recording.json", { ...status, diagnostic: "live transcription stalled" });
   await assert.rejects(segment.read(), /interrupted/);
-  assert.equal(rows[0].text, "会议");
-  assert.equal(rows[0].original, "會議");
+  assert.equal(rows[0].text, "會議");
   await put("recording.json", { ...status, remote_audio: "missing" });
   assert.deepEqual(await segment.read(), []);
   assert.equal(segment.remoteMissing(), false);
@@ -708,7 +764,7 @@ async function listenerFixture(t, options = {}) {
   const { registerConnectAgent } = await import("../server/connect-agent.ts");
   const { createPaseoApi } = await import("@getpaseo/client");
   const feed = [], tail = [], sends = [], cards = [];
-  const sessions = createMeetings({ simulated: true, start: async () => ({
+  const sessions = createMeetings({ local: options.local, simulated: !options.local, start: async () => ({
     originalConfirmed: options.originalConfirmed,
     processed: options.processed,
     read: async () => feed.splice(0), readFinal: async () => tail.splice(0), stop: async () => true,
@@ -728,15 +784,15 @@ async function listenerFixture(t, options = {}) {
   });
   let rpc;
   const agent = registerMeetingAgent({ handle: (_, fn) => { rpc = fn; } }, sessions, service,
-    async (_, id) => id === alice.agentId ? { ...owner } : bob, true);
+    async (_, id) => id === alice.agentId ? { ...owner } : bob, !options.local);
   const { tool } = registerConnectAgent({ handle() {} }, Promise.resolve("/unused"), service, async () => true, agent);
   const { id } = await agent.propose(paseo, alice.agentId);
   const call = fields => rpc({ agentId: alice.agentId, id, locale: options.locale ?? "zh", ...fields }, { paseo });
   const act = (action, fields) => call({ control: { action, version: sessions.status(alice, id).version, ...fields } });
-  const start = { action: "start", version: 0, mode: "listen", environment: "offline",
+  const start = { action: "start", version: 0, mode: options.mode ?? "listen", environment: "offline",
     language: { recognition: "zh", output: "simplified" } };
   await Promise.all([call({ control: start }), call({ control: start })]);
-  await agent.bindTurn(paseo, owner.agentId, owner.turnId);
+  if (sends.length) await agent.bindTurn(paseo, owner.agentId, owner.turnId);
   const pull = async (afterSeq, { agentId = alice.agentId, meetingId = id, phase = "live", signal = new AbortController().signal } = {}) => {
     const input = tool.input.parse({ action: "meeting_read", app: "minutes",
       ...(afterSeq === undefined ? {} : { meetingId, afterSeq, phase }) });
@@ -1206,7 +1262,7 @@ test("a stopped live transcript follows the exact archive inode and verifies the
 test("processed evidence replaces live rows without moving the listener cursor across pauses", async t => {
   let part = 0;
   const { feed, sessions, act, pull, call, publish } = await listenerFixture(t, {
-    processed: async () => ++part === 1 ? { lines: [{ text: "周会", offsetMs: 2000 }, { text: "结束", offsetMs: 3000 }] } : undefined,
+    processed: async () => ++part === 1 ? { lines: [{ text: "週會记录", offsetMs: 2000 }, { text: "结束", offsetMs: 3000 }] } : undefined,
   });
   feed.push({ line: 1, text: "周围", offsetMs: 0 });
   await sessions.poll();
@@ -1219,11 +1275,11 @@ test("processed evidence replaces live rows without moving the listener cursor a
   if (live.nextPhase === "live") live = await pull(live.nextSeq);
   assert.equal(live.nextPhase, "original");
   const raw = await pull(0, { phase: "original" });
-  assert.deepEqual(raw.lines.map(x => [x.seq, x.segment, x.text]), [[1,1,"周会"],[2,1,"结束"],[3,2,"第二段"]]);
+  assert.deepEqual(raw.lines.map(x => [x.seq, x.segment, x.text]), [[1,1,"週會记录"],[2,1,"结束"],[3,2,"第二段"]]);
   assert.equal(raw.lines[0].elapsedMs, 2000);
   const view = await call({ read: { afterSeq: 0, limit: 100 } });
   assert.equal(view.meeting.recap.fallback, true);
-  assert.equal(view.transcript.lines[0].text, "周会");
+  assert.equal(view.transcript.lines[0].text, "週會记录");
   const posted = await publish({ title: "研发周会", topics: [{ heading: "议程", items: [{ label: "结论", text: "结束", seq: 2 }] }] });
   assert.ok(!posted.isError);
   assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript.lines[1].text, "结束");
@@ -1251,4 +1307,120 @@ test("processed audio binds to its own WAV, keeps timestamps and respects later 
   await writeFile(path, "manual edit");
   assert.equal(await result.setTitle("replacement"), false);
   assert.equal(await readFile(path, "utf8"), "manual edit");
+});
+
+function localLine(line, text) {
+  return { line, text, source: "mic", offsetMs: line * 1000, native: JSON.stringify({ text, source: "mic" }) };
+}
+
+test("local called mode stays idle, reads only on a bound mention and wakes again for the complete recap", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { feed, tail, sessions, owner, id, sends, act, pull, publish } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(...Array.from({ length: 60 }, (_, i) => localLine(i + 1, "普通讨论")));
+  await sessions.poll();
+  t.mock.timers.tick(100_000);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  feed.push(localLine(61, "Da 5 id，请确认发布时间。"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].options.activeTurnBehavior, "queue");
+  assert.doesNotMatch(sends[0].text, /发布时间/);
+  assert.equal(await pull(undefined, { agentId: bob.agentId }), null);
+  t.mock.timers.tick(90_000);
+  assert.ok(sessions.awaitingTurn(owner.agentId));
+  const page = await pull();
+  assert.equal(page.lines.at(-1).seq, 61);
+  assert.ok(page.lines.length <= 6);
+  assert.equal(page.batchComplete, true);
+  assert.match(page.instruction, /end this turn/i);
+  assert.equal(await pull(page.nextSeq), null);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  assert.equal(sessions.status(owner, id).canReconnect, false);
+  tail.push(localLine(62, "周五发布"));
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "recap";
+  const first = await pull();
+  assert.equal(first.phase, "original");
+  assert.equal(first.lines[0].seq, 1);
+  const last = await pull(first.nextSeq, { phase: first.nextPhase });
+  assert.equal(last.originalRead, 62);
+  assert.equal(last.originalComplete, true);
+  assert.match(last.skill, /meeting_publish/);
+  assert.equal((await publish({ title: "确认", topics: [{ heading: "发布", items: [{ label: "时间", text: "周五", seq: 62 }] }] })).isError, undefined);
+});
+
+for (const mode of ["listen", "join"]) test("local " + mode + " batches speech and coalesces queued work on stop", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode });
+  feed.push(localLine(1, "第一句"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  t.mock.timers.tick(60_000);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  const batch = await pull();
+  assert.equal(batch.batchComplete, true);
+  assert.equal(batch.lines.length, 1);
+  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 2, "新内容")));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 2);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "next";
+  const original = await pull();
+  assert.equal(original.phase, "original");
+  assert.equal(original.originalRead, 13);
+});
+
+test("a name split by the recognizer wakes the same Bot and cancellation still permits a recap", async t => {
+  const { feed, sessions, owner, sends, act, pull, id } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(localLine(1, "请问 Da"));
+  await sessions.poll();
+  feed.push(localLine(2, "5id 可以解释一下吗？"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  assert.equal((await pull()).batchComplete, true);
+  sessions.turnEnded(owner.agentId, owner.turnId, false);
+  assert.equal(sessions.status(owner, id).canReconnect, true);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "recap";
+  assert.equal((await pull()).originalRead, 2);
+});
+
+test("switching out of called mode only batches new speech and waits for a live turn to finish before recap", async t => {
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(...Array.from({ length: 20 }, (_, i) => localLine(i + 1, "旁白")));
+  await sessions.poll();
+  await act("mode", { mode: "listen" });
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 0);
+  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 21, "讨论")));
+  await sessions.poll();
+  await settle();
+  assert.equal((await pull()).lines[0].seq, 21);
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 1);
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  await settle();
+  owner.turnId = "recap";
+  assert.equal(sends.length, 2);
+  assert.equal((await pull()).originalRead, 32);
 });

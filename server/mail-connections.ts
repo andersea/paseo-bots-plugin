@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import nodemailer from "nodemailer";
-import { SocksClient } from "socks";
+import { nodemailer, SocksClient } from "#server-dependencies";
 import { address, defaultMailExemptions, type MailReviewAction, mailPresets, microsoft, type MailCapability, type MailGrant, type MailChange, type MailConnection, type MailDevice, type MailEndpoint, type MailProvider } from "../shared/mail.ts";
 import { createKeyedSerialQueue, createSerialQueue } from "./serial-queue.ts";
 import { readJson, writeJson } from "./json-file.ts";

@@ -1,7 +1,7 @@
 import { connect as tlsConnect } from "node:tls";
 import { getProxyForUrl } from "proxy-from-env";
-import { SocksClient } from "socks";
-import { Agent, ProxyAgent, type Dispatcher } from "undici";
+import { Agent, ProxyAgent, SocksClient } from "#server-dependencies";
+import type { Dispatcher } from "undici";
 
 const agents = new Map<string, Dispatcher>();
 export const proxyEnvName = /^(?:https?|all|no)_proxy$/i;

@@ -44,7 +44,7 @@ const illustration = `<svg class="art" viewBox="0 0 190 125" aria-hidden="true">
 type Copy = Pick<ReturnType<typeof meetingOutputCopy>, "topics" | "distribution" | "verify" | "actions">;
 type Colors = { foreground: string; foregroundMuted: string; border: string };
 
-function styles(fontSize: number, colors: Colors, dark: boolean) {
+function styles(fontSize: number, colors: Colors, dark: boolean, inline: boolean) {
   const tones = dark ? [
     ["#a4c7ff", "#1b2c43", "#639bff"], ["#ccb8ff", "#302742", "#aa87f1"],
     ["#76e2c8", "#143731", "#38bca5"], ["#ffc475", "#392b20", "#f6a649"],
@@ -54,7 +54,8 @@ function styles(fontSize: number, colors: Colors, dark: boolean) {
   ];
   return `<style>
 *{box-sizing:border-box}
-body{margin:0;background:transparent;color:${colors.foreground};font:${fontSize}px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
+:host{display:block;container-type:inline-size;user-select:text}
+body,main{margin:0;background:transparent;color:${colors.foreground};font:${fontSize}px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
 ${tones.map(([tone, tint, ink], i) => `.t${i}{--tone:${tone};--tint:${tint};--ink:${ink}}`).join("")}
 h1,h2,h3,p,ul{margin:0;padding:0}
 h1,h2,h3,b{font-weight:600}
@@ -82,7 +83,7 @@ p time{margin-left:8px}
 .flag{display:flex;gap:9px;margin-top:12px}.flag svg{margin-top:3px}
 li{display:grid;grid-template-columns:minmax(6em,18%) 1fr auto;gap:10px;align-items:baseline;border-top:1px solid ${colors.border};padding:10px 0}
 li:last-child{padding-bottom:0}
-@media(max-width:550px){
+@${inline ? "container" : "media"} (max-width:550px){
 .hero,.topic,.flag{padding:12px}h1{font-size:1.4em}
 .hero{position:relative;display:block}.art{position:absolute;top:4px;right:8px;width:62px}
 .count{min-height:36px;padding-right:62px;flex-wrap:wrap}
@@ -110,7 +111,7 @@ function chapterBounds(topics: MeetingNotes["topics"], data: MeetingRecap) {
   return bounds;
 }
 
-export function meetingDocument(notes: MeetingNotes, data: MeetingRecap, fontSize: number, colors: Colors, copy: Copy, dark: boolean) {
+export function meetingDocument(notes: MeetingNotes, data: MeetingRecap, fontSize: number, colors: Colors, copy: Copy, dark: boolean, inline = false) {
   const { overview, topics } = notes;
   const { elapsedMs, times } = data;
   const stamp = (ms?: number) => ms === undefined ? "" : `<time>${clock(ms)}</time>`;
@@ -140,6 +141,6 @@ export function meetingDocument(notes: MeetingNotes, data: MeetingRecap, fontSiz
     return `<section class="topic t${i % 4}"><h3>${icon("topic")}<span>${escapeText(topic.heading)}</span>${bounds ? `<time>${range(i)}</time>` : ""}</h3>
       ${paragraphs.join("")}</section>`;
   }).join("");
-  return `${styles(fontSize, colors, dark)}<main>${hero}${band}${cards ? `<div class="grid">${cards}</div>` : ""}${checks.join("")}
+  return `${styles(fontSize, colors, dark, inline)}<main>${hero}${band}${cards ? `<div class="grid">${cards}</div>` : ""}${checks.join("")}
     ${actions.length ? `<h2>${icon("list")}${copy.actions}</h2><ul>${actions.join("")}</ul>` : ""}</main>`;
 }

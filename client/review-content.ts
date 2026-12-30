@@ -1,5 +1,4 @@
-import { diffLines } from "diff";
-import { isMap, isScalar, parseDocument } from "yaml";
+import { diffLines, isMap, isScalar, parseDocument } from "#client-dependencies";
 import type { BotAgentConfig } from "../shared/bots";
 import { skillFrontMatter } from "../shared/skill-markdown.ts";
 

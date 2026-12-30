@@ -66,7 +66,7 @@ test("the catalog lists current apps without probing provider prerequisites", as
   const connect = createConnect(root, lifetime.signal, { "remote-mcp": adapter, composio: adapter, "lark-cli": adapter, "apple-apps": adapter, obsidian: adapter });
 
   assert.deepEqual(await connect.list(), {
-    minutes: { kind: "connect" }, composio: { kind: "connect" }, "feishu-docs": { kind: "connect" }, "apple-apps": { kind: "connect" }, obsidian: { kind: "connect" },
+    composio: { kind: "connect" }, "feishu-docs": { kind: "connect" }, "apple-apps": { kind: "connect" }, obsidian: { kind: "connect" },
   });
   assert.deepEqual(checks, []);
 

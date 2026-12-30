@@ -9,7 +9,6 @@ import { z } from "zod";
 import { UnconfirmedStop, type MeetingDriver, type MeetingSegment } from "./meetings.ts";
 import { processedTranscript } from "./minutes-processed.ts";
 import { bindOriginal } from "./minutes-original.ts";
-import { transcriptForOutput } from "./minutes-text.ts";
 import { defaultMinutesLanguage } from "../shared/minutes-language.ts";
 import type { ConnectProvider } from "./connect-provider.ts";
 
@@ -292,11 +291,9 @@ export function createMinutesCli({ replay, onDisconnect }: { replay?: string; on
         if (rejected && !events.length) throw new Error("binding");
         lastLine = line;
         const native = await original?.snapshot(events, final);
-        return events.map((row, index) => {
-          const text = transcriptForOutput(row.text, language.output);
-          return { line: row.line, text, ...(text !== row.text && { original: row.text }), offsetMs: row.offset_ms,
-            native: native?.[index] };
-        });
+        return events.map((row, index) => ({
+          line: row.line, text: row.text, offsetMs: row.offset_ms, native: native?.[index],
+        }));
       }
       async function stopped() {
         if (!closed) return false;

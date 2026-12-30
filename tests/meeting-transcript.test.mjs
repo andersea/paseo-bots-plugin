@@ -130,3 +130,21 @@ for (const fault of ["missing", "truncated", "replaced"]) {
     assert.equal(source.confirmed, false);
   });
 }
+
+test("disk pressure preserves committed evidence and retries the pending batch", async t => {
+  const { path } = await fixture(t);
+  const file = await open(path + ".log", "wx+", 0o600);
+  const log = createTranscript(async () => file);
+  t.after(() => log.close());
+  const row = seq => ({ seq, segment: 1, line: seq, text: "原文", native: "{}", elapsedMs: seq * 100 });
+  await log.append([row(1)]);
+  const original = { write: file.write, writeFile: file.writeFile };
+  file.write = file.writeFile = async () => { throw Error("ENOSPC"); };
+  await log.append([row(2)]);
+  assert.deepEqual(await log.page(0, 50, undefined, true), [row(1)]);
+  assert.equal(log.time(2, new Set()), undefined);
+  Object.assign(file, original);
+  await log.append([row(3)]);
+  assert.deepEqual(await log.page(0, 50, undefined, true), [row(1), row(2), row(3)]);
+  assert.equal(log.failed, false);
+});

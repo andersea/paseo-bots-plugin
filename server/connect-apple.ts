@@ -1,7 +1,6 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client, StdioClientTransport } from "#server-dependencies";
 import { callDiscoveredTool, discover } from "./connect-mcp.ts";
 import { ConnectError, type ConnectProvider } from "./connect-provider.ts";
 import { proxyEnvName } from "./http-proxy.ts";

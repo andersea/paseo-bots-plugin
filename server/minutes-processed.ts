@@ -2,7 +2,7 @@ import { constants, open, lstat, rename, unlink, writeFile } from "node:fs/promi
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { parse } from "yaml";
+import { parseYaml as parse } from "#server-dependencies";
 import { z } from "zod";
 
 const processedEvent = z.object({
