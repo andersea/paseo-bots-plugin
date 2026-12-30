@@ -119,9 +119,8 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeMail = cachedCard(MAIL_CARD_KIND, mailCard, MailCard);
   const removeConnect = cachedCard(connectCardKind, connectCard, ConnectCard);
-  const removeConsole = registerMeetingConsole(client, cache);
-  const removeMeeting = cachedCard(meetingCardKind, meetingCard, props =>
-    <MeetingCard {...props} consoleEnabled={!!removeConsole} />);
+  const meetingConsole = registerMeetingConsole(client, cache);
+  const removeMeeting = cachedCard(meetingCardKind, meetingCard, meetingConsole?.Card ?? MeetingCard);
   const removeMeetingRecap = client.addTimelineRenderer({
     kind: meetingRecapKind, version: 1, schema: meetingRecap, Component: MeetingRecapCard,
   });
@@ -145,5 +144,5 @@ export default function contribute(client: PluginClientContext) {
   const removeMailTimeline = client.addTimelineTransformer?.(mailConnectionTimeline);
   const removeMcpTimeline = client.addTimelineTransformer?.(privateMcpTimeline);
   const removeMcpAuth = cachedCard(privateMcpAuthKind, privateMcpAuth, PrivateMcpAuthNotice);
-  return () => { removeStarters(); removeTeamRow(); removeSettingsNavigation?.(); removeShortcuts?.(); removeMcpTimeline?.(); removeMcpAuth(); removeMailTimeline?.(); removeDelegationTimeline?.(); removeDelegationStarted(); removeDelegation?.(); removeDelegationSource?.(); reviews.dispose(); removeReview(); removeObsidianReview(); removeConsole?.(); removeMeeting(); removeMeetingRecap(); removeConnect(); removeMail(); removeSidebar(); removeSettings(); removeNavigation(); removeResult(); disconnect(); };
+  return () => { removeStarters(); removeTeamRow(); removeSettingsNavigation?.(); removeShortcuts?.(); removeMcpTimeline?.(); removeMcpAuth(); removeMailTimeline?.(); removeDelegationTimeline?.(); removeDelegationStarted(); removeDelegation?.(); removeDelegationSource?.(); reviews.dispose(); removeReview(); removeObsidianReview(); meetingConsole?.remove(); removeMeeting(); removeMeetingRecap(); removeConnect(); removeMail(); removeSidebar(); removeSettings(); removeNavigation(); removeResult(); disconnect(); };
 }

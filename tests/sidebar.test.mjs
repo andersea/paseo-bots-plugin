@@ -1725,6 +1725,78 @@ test("event editor and chat show the same choices and connection actions are ind
   }
 });
 
+test("each client keeps chat controls until its matching live meeting pill mounts", t => {
+  const ui = stubs["@getpaseo/plugin/client/ui"];
+  const sdk = stubs["@getpaseo/plugin/client"];
+  ui.ComposerPill = ({ label }) => createElement("button", {}, label);
+  t.after(() => { delete ui.ComposerPill; effects = undefined; });
+  let statuses = ["live"], id;
+  t.mock.method(sdk, "useSubscription", (_, input, listener) => {
+    const sent = require("react").useRef(false);
+    if (id && !sent.current && !input.id) {
+      sent.current = true;
+      listener({ id });
+    }
+    const [step, advance] = useState(0);
+    if (step + 1 < statuses.length) advance(step + 1);
+    return { status: statuses[step] };
+  });
+  const { registerMeetingConsole } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
+  const cache = new QueryClient();
+  t.after(() => cache.clear());
+  const props = { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } };
+  for (const key of ["demo", "other"]) cache.setQueryData(["minutes", "agent", key, "host"], {
+    id: key, state: "active", local: true, mode: "called", elapsedMs: 1000, audio: {}, gaps: [], language: { output: "original" },
+  });
+  function client() {
+    let Entry;
+    const registration = registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; return () => {}; } }, cache);
+    return {
+      card: () => renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
+        createElement(registration.Card, props))),
+      mount() {
+        effects = [];
+        const html = renderToStaticMarkup(createElement(Entry, props));
+        const cleanups = effects.map(effect => effect()).filter(Boolean);
+        effects = undefined;
+        return { html, unmount: () => cleanups.forEach(cleanup => cleanup()) };
+      },
+    };
+  }
+  const first = client(), second = client();
+  assert.equal(second.mount().html, "");
+  assert.match(second.card(), /minutesEnd.*minutesPause/);
+  id = "demo";
+  const live = first.mount();
+  assert.match(live.html, /meeting-pill-time/);
+  assert.equal(first.card(), "");
+  assert.match(second.card(), /minutesEnd.*minutesPause/);
+  live.unmount();
+  statuses = ["live", "live", "connecting", "live"];
+  assert.equal(first.mount().html, "");
+  assert.match(first.card(), /minutesEnd.*minutesPause/);
+  for (const status of ["closed", "connecting", "error"]) {
+    statuses = ["live", "live", status];
+    assert.equal(first.mount().html, "");
+    assert.match(first.card(), /minutesEnd.*minutesPause/);
+  }
+  statuses = ["live"];
+  id = "other";
+  const other = first.mount();
+  assert.match(first.card(), /minutesEnd.*minutesPause/);
+  other.unmount();
+  statuses = ["connecting", "connecting", "live"];
+  id = "demo";
+  const recovered = first.mount();
+  assert.equal(first.card(), "");
+  recovered.unmount();
+  assert.match(first.card(), /minutesEnd.*minutesPause/);
+  for (const expired of [null, { state: "cancelled" }]) {
+    cache.setQueryData(["minutes", "agent", "demo", "host"], expired);
+    assert.equal(first.card(), "");
+  }
+});
+
 test("the composer shows a single owner meeting with elapsed time visible before a long title", () => {
   const ui = stubs["@getpaseo/plugin/client/ui"];
   const sdk = stubs["@getpaseo/plugin/client"];
@@ -1765,20 +1837,20 @@ test("the composer shows a single owner meeting with elapsed time visible before
 test("meeting progress follows source checks, speech, stopping and recap generation", () => {
   const { MeetingCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const client = new QueryClient();
-  const render = (state, backlog = 0, gaps = [], extra = {}, consoleEnabled = false) => {
+  const render = (state, backlog = 0, gaps = [], extra = {}, consoleState) => {
     client.setQueryData(["minutes", "agent", "demo", "host"], {
       state, connected: true, local: true, name: "Bot", environment: "offline", mode: "called", elapsedMs: 1000,
       language: { output: "original" }, audio: { mic: "speaking", backlog }, gap: !!gaps.length, gaps, ...extra,
     });
     return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MeetingCard,
-      { consoleEnabled, theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
+      { consoleState, theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
   };
   for (const state of ["draft", "active", "paused", "checking", "stopping"]) {
-    assert.equal(render(state, 0, [], {}, true), "");
+    assert.equal(render(state, 0, [], {}, "visible"), "");
   }
   assert.match(render("done", 0, [], {
     listener: "finished", recap: { hasText: true, output: "original", pauses: [], elapsedMs: 5000 },
-  }, true), /minutesTailRead/);
+  }, "visible"), /minutesTailRead/);
   client.setQueryData(["meeting-latest", "agent", "demo"], { text: "预算调整", source: "system", elapsedMs: 9000 });
   const compact = render("active", 0, [], { id: "demo" }).replace(/<[^>]+>/g, "");
   assert.match(compact, /预算调整/);
