@@ -99,6 +99,7 @@ type Turn = {
 export type Gap = { source: Source; from: number; to: number };
 
 const maxBufferedFrames = 3000;
+const endSilenceMs = 1200;
 
 function truncated(previous: string, text: string) {
   const plain = (value: string) => value.replace(/[\s\p{P}]/gu, "");
@@ -250,7 +251,7 @@ export function createSpeech(worker: Stream, changed?: (final: boolean) => void)
     turn.end = ms + 20;
     turn.quiet = quiet ? turn.quiet + 1 : 0;
     // Reserve half the replay buffer for incoming audio while a continuous stream finalizes.
-    if (turn.quiet >= 18 || turn.frames.length >= maxBufferedFrames / 2) {
+    if (turn.quiet * 20 >= endSilenceMs || turn.frames.length >= maxBufferedFrames / 2) {
       turn.ready = true;
       track.current = undefined;
     }

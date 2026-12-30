@@ -47,10 +47,10 @@ export class UnconfirmedStop extends Error {
 }
 
 type DraftOptions = Pick<MeetingSnapshot, "environment" | "mode" | "title">;
-type Notify = (messageId: string, reason: "called" | "batch" | "recap") => Promise<void>;
+type Notify = (messageId: string, reason: "called" | "recap") => Promise<void>;
 type Run = {
   watchers?: Set<() => void>;
-  follow?: { notify: Notify; modeStart: number; since?: number; mention?: number; until?: number; delivered?: boolean };
+  follow?: { notify: Notify; modeStart: number; mention?: number; until?: number; delivered?: boolean };
   controller: AbortController;
   autoTitle?: boolean;
   parts: { segment: number; start: number; end: number; result: Promise<Processed | undefined> }[];
@@ -206,7 +206,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (run.follow) {
       run.follow.delivered = false;
       run.follow.until = run.log.count;
-      run.follow.since = run.follow.mention = undefined;
+      run.follow.mention = undefined;
     }
     run.request = randomUUID();
     run.turnId = undefined;
@@ -229,17 +229,12 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       if (!run.view.recap?.hasText) return;
       run.originalSeq = 0;
     } else {
-      if (run.view.state !== "active" || run.view.listener === "interrupted" || run.log.count <= run.confirmedSeq) return;
-      run.confirmedSeq = Math.max(run.confirmedSeq, follow.modeStart);
-      if (run.view.mode === "called") {
-        if (!follow.mention) return;
-        run.confirmedSeq = Math.max(run.confirmedSeq, follow.mention - 6);
-      } else if (run.log.count - run.confirmedSeq < 12 &&
-          (follow.since === undefined || Date.now() - follow.since < 60_000)) return;
+      if (run.view.state !== "active" || run.view.mode !== "called" || !follow.mention) return;
+      run.confirmedSeq = Math.max(run.confirmedSeq, follow.modeStart, follow.mention - 6);
       run.offeredSeq = run.confirmedSeq;
     }
     const messageId = requestTurn(run);
-    void follow.notify(messageId, recap ? "recap" : run.view.mode === "called" ? "called" : "batch")
+    void follow.notify(messageId, recap ? "recap" : "called")
       .catch(() => launchFailed(run.owner, run.view.id, messageId));
   }
 
@@ -484,18 +479,15 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     await run.log.append(batch);
     if (!batch.length) return;
     notifyTranscript(run);
-    if (run.follow) {
-      run.follow.since ??= Date.now();
-      if (run.view.mode === "called") {
-        const name = spokenName(run.view.name);
-        for (const [index, row] of batch.entries()) {
-          if (!name || run.follow.mention) break;
-          const prior = batch[index - 1] ?? previous;
-          const adjacent = prior && prior.seq > run.follow.modeStart && prior.segment === row.segment &&
-            prior.source === row.source && prior.line + 1 === row.line && row.elapsedMs - prior.elapsedMs <= 5500;
-          const prefix = adjacent && name.length > 1 ? spokenName(prior.text).slice(1 - name.length) : "";
-          if ((prefix + spokenName(row.text)).includes(name)) run.follow.mention = row.seq;
-        }
+    if (run.follow && run.view.mode === "called") {
+      const name = spokenName(run.view.name);
+      for (const [index, row] of batch.entries()) {
+        if (!name || run.follow.mention) break;
+        const prior = batch[index - 1] ?? previous;
+        const adjacent = prior && prior.seq > run.follow.modeStart && prior.segment === row.segment &&
+          prior.source === row.source && prior.line + 1 === row.line && row.elapsedMs - prior.elapsedMs <= 5500;
+        const prefix = adjacent && name.length > 1 ? spokenName(prior.text).slice(1 - name.length) : "";
+        if ((prefix + spokenName(row.text)).includes(name)) run.follow.mention = row.seq;
       }
     }
     run.wake?.();
@@ -772,7 +764,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           if (state === "active" || state === "paused" || state === "interrupted") {
             if (run.follow && run.view.mode !== control.mode) {
               run.follow.modeStart = run.log.count;
-              run.follow.mention = run.follow.since = undefined;
+              run.follow.mention = undefined;
             }
             run.view.mode = control.mode;
             transition(run, state, run.view.issue);

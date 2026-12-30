@@ -4,7 +4,7 @@ import { connectLocale } from "./connect.ts";
 import { minutesLanguage, minutesOutput } from "./minutes-language.ts";
 
 export const meetingEnvironment = z.enum(["online", "offline"]);
-export const meetingMode = z.enum(["listen", "called", "join"]);
+export const meetingMode = z.enum(["listen", "called"]);
 export const meetingState = z.enum(["draft", "cancelled", "checking", "active", "interrupted", "stopping", "processing", "stopFailed", "paused", "done"]);
 export const meetingIssue = z.enum(["busy", "disconnected", "unsupported", "model", "permission", "source", "binding", "interrupted", "stop", "stale"]);
 // Cc is U+0000–U+001F and U+007F–U+009F. Spell it out: tool schemas reject \p{}.

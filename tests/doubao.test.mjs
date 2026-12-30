@@ -346,7 +346,13 @@ test("live speech replaces partials before a pause and commits one complete sent
   assert.equal(ends, 0);
   assert.equal(speech.read().length, 0);
   assert.equal(chunks.reduce((n, len) => n + len, 0), 6200 * 32);
-  for (let ms = 6200; ms < 6800; ms += 20) speech.push("mic", ms, Buffer.alloc(640));
+  const quiet = Buffer.alloc(640);
+  for (let ms = 6200; ms < 7000; ms += 20) speech.push("mic", ms, quiet);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ends, 0);
+  assert.equal(speech.partial().text, "今天讨论预算");
+  for (let ms = 7000; ms < 7400; ms += 20) speech.push("mic", ms, frame);
+  for (let ms = 7400; ms < 8600; ms += 20) speech.push("mic", ms, quiet);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(ends, 1);
   assert.equal(speech.partial(), undefined);

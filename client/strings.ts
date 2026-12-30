@@ -96,7 +96,6 @@ export const translations = {
   minutesOfflineHint: ["This Mac records only the default mic, discards the audio after transcription and sends only text to the Bot.", null, "本机仅录制默认麦克风，转写后丢弃音频，只把文字发给 Bot。"],
   minutesListen: ["Listen", null, "旁听"],
   minutesCalled: ["When called", null, "点名"],
-  minutesJoin: ["Participate", null, "参会"],
   minutesDemo: ["Simulation · sample data", null, "模拟回放 · 示例数据"],
   minutesCancelled: ["Cancelled", null, "已取消"],
   minutesChecking: ["Checking audio sources", null, "正在检查音源"],
