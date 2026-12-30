@@ -60,7 +60,7 @@ test("confirmation claims one host; stopping retains ownership until verified", 
   assert.equal(live.device, "USB microphone");
   assert.equal(rejected.issue, "busy");
   assert.equal(attempts, 1);
-  const duplicate = await meetings.act(alice, draft.id, { action: "start", version: draft.version, environment: "offline", mode: "join" });
+  const duplicate = await meetings.act(alice, draft.id, { action: "start", version: draft.version, environment: "offline", mode: "called" });
   assert.equal(duplicate.environment, "online");
   const failed = await meetings.act(alice, draft.id, { action: "pause", version: live.version });
   assert.equal(failed.state, "stopFailed");
@@ -105,11 +105,11 @@ test("raw lines remain scoped, duplicate lines are dropped and stale segments ca
   await meetings.poll();
   assert.equal(meetings.status(alice, live.id).mode, "called");
   assert.equal((await meetings.read(alice, live.id, 1, 10)).lines.at(-1).line, 3);
-  live = await meetings.act(alice, live.id, { action: "mode", version: live.version, mode: "join" });
+  live = await meetings.act(alice, live.id, { action: "mode", version: live.version, mode: "listen" });
   feed.push({ line: 5, text: "We need to clarify the migration plan.", offsetMs: 5000 });
   await meetings.poll();
   assert.equal(meetings.status(alice, live.id).gap, true);
-  assert.equal(meetings.status(alice, live.id).mode, "join");
+  assert.equal(meetings.status(alice, live.id).mode, "listen");
   live = await meetings.act(alice, live.id, { action: "end", version: live.version });
   assert.equal(live.state, "done");
   assert.deepEqual(live.recap.gaps[0], { from: 4000, to: 5000 });
@@ -191,7 +191,7 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
     const md = await readFile(join(output, file), "utf8");
     assert.match(md, /minutes-demo-seed/u);
     const first = md.split("## Transcript\n")[1].trim().split("\n")[0].replace(/^\*\*[^*]+\*\*:\s*/u, "");
-    const mode = ["called", "listen", "join", "listen", "join"][index];
+    const mode = index % 2 ? "listen" : "called";
     const environment = index % 2 ? "online" : "offline";
     const language = { recognition: ["en", "zh", "auto", "en", "zh"][index],
       output: ["english", "simplified", "traditional", "original", "english"][index] };
@@ -344,7 +344,7 @@ test("verified final lines are included without waking another analysis batch", 
     },
   }, { pollMs: 60_000 });
   const draft = meetings.propose(alice);
-  const active = await meetings.act(alice, draft.id, { action: "start", version: 0, environment: "online", mode: "join" });
+  const active = await meetings.act(alice, draft.id, { action: "start", version: 0, environment: "online", mode: "listen" });
   const launch = meetings.launch(alice, draft.id);
   meetings.bindTurn(alice.agentId, "turn", launch.messageId);
   const done = await meetings.act(alice, draft.id, { action: "end", version: active.version });
@@ -388,8 +388,10 @@ test("a local replay posts one timestamped recap in the owning chat without laun
   unavailable = false;
   const { meeting: stopped } = await act(undefined);
   assert.equal(stopped.published, false);
+  assert.equal(meetings.current(alice), draft.id);
   const retry = { action: "end", version: stopped.version };
   assert.equal((await act(retry)).meeting.published, true);
+  assert.equal(meetings.current(alice), undefined);
   await act(retry);
   const notes = cards.filter(c => c.item.kind === "bot-minutes-recap");
   assert.equal(notes.length, 1);
@@ -430,8 +432,15 @@ test("meeting controls are scoped to the owning chat and capture waits for expli
   const agent = registerMeetingAgent(server, meetings, service,
     async (_paseo, id) => [alice, bob].find(({ agentId }) => agentId === id), true);
   const connect = registerConnectAgent(server, Promise.resolve("/unused"), service, async () => true, agent);
-  const request = { action: "meeting_start", app: "minutes", task: "Start an in-person meeting in join mode.",
-    environment: "offline", mode: "join" };
+  const request = { action: "meeting_start", app: "minutes", task: "Start an in-person meeting in called mode.",
+    environment: "offline", mode: "called" };
+  const { meetingAction } = await import("../shared/meetings.ts");
+  for (const mode of ["listen", "called", "join"]) {
+    const supported = mode !== "join";
+    assert.equal(connect.tool.input.safeParse({ ...request, mode }).success, supported);
+    assert.equal(meetingAction.safeParse({ action: "start", version: 0, environment: "offline", mode }).success, supported);
+    assert.equal(meetingAction.safeParse({ action: "mode", version: 1, mode }).success, supported);
+  }
   assert.equal((await connect.tool.execute(request, { agent: agents[2], paseo })).isError, true);
   assert.equal((await connect.tool.execute(request, { agent: agents[0], paseo })).isError, undefined);
   assert.equal(starts, 0);
@@ -459,9 +468,9 @@ test("meeting controls are scoped to the owning chat and capture waits for expli
   assert.deepEqual(await rpc({ id, agentId: bob.agentId }, { paseo }), {});
   const { meeting } = await rpc({ id, agentId: alice.agentId }, { paseo });
   assert.equal(meeting.environment, "offline");
-  assert.equal(meeting.mode, "join");
+  assert.equal(meeting.mode, "called");
   await rpc({ id, agentId: alice.agentId,
-    control: { action: "start", environment: "offline", mode: "join", version: meeting.version } }, { paseo });
+    control: { action: "start", environment: "offline", mode: "called", version: meeting.version } }, { paseo });
   assert.equal(starts, 1);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, alice.agentId);
@@ -543,7 +552,7 @@ test("draft language snapshots survive default edits, retries, mode changes and 
   await action("start", { environment: "offline", mode: "called" });
   assert.equal(first.state, "active");
   defaults = { recognition: "zh", output: "original" };
-  await action("mode", { mode: "join" });
+  await action("mode", { mode: "listen" });
   assert.deepEqual(first.language, override);
   await action("pause");
   await action("resume");
@@ -916,6 +925,7 @@ test("unread tail expires without another Agent message", async t => {
   await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(await pull(0), null);
   assert.equal(sessions.status(alice, id).listener, "interrupted");
+  assert.equal(sessions.current(alice), undefined);
   assert.equal(sends.length, 1);
 });
 
@@ -995,9 +1005,9 @@ test("a published overview binds chapter starts and highlights to original trans
   await act("end");
   await pull(page.nextSeq);
   await pull(0, { phase: "original" });
-  const notes = { title: "Review", overview: { headline: "Pilot agreed", summary: "Confirm the dates.", seq: 2 },
+  const notes = { title: "Review", overview: { headline: "Pilot agreed", summary: "Confirm the dates.", seq: 2, illustration: "document" },
     topics: [
-      { heading: "Scope", startSeq: 1, items: [{ label: "Plan", text: "Review", seq: 1 }] },
+      { heading: "Scope", marker: "Intro", layout: "timeline", startSeq: 1, items: [{ label: "Plan", text: "Review", seq: 1 }] },
       { heading: "Pilot", startSeq: 2, items: [{ label: "Decision", text: "Run a pilot", seq: 2 },
         { kind: "action", label: "Team", text: "Confirm dates", seq: 3 }] },
     ] };
@@ -1008,40 +1018,50 @@ test("a published overview binds chapter starts and highlights to original trans
   assert.deepEqual(data.times, [0, 30000, 60000]);
   assert.deepEqual(data.topicStarts, [0, 30000]);
   assert.equal(data.overviewMs, 30000);
+  assert.equal(data.notes.overview.illustration, "document");
+  assert.equal(data.notes.topics[0].layout, "timeline");
   assert.equal(data.notes.topics[1].items[1].kind, "action");
 });
 
-test("overview duration bands use verified intervals and keep grouped evidence in order", async () => {
+test("a recap follows evidence time independently of the report order and the recording pauses", async () => {
   const { meetingDocument } = await import("../client/meeting-document.ts");
-  const notes = { title: "Review", overview: { headline: "Decide <today>", summary: "A & B", seq: 1 },
+  const notes = { title: "Review", overview: { headline: "Decide <today>", summary: "A & B", seq: 3 },
     topics: [
-      { heading: "Terms", startSeq: 1, items: [{ label: "Decision", text: "Renew", seq: 1 },
-        { kind: "action", label: "<img>", text: "Follow up", seq: 2 }] },
-      { heading: "Timing", startSeq: 3, items: [{ label: "Plan", text: "Start soon", seq: 3 },
-        { kind: "verify", label: "Date", text: "<script>check</script>", seq: 4 }] },
+      { heading: "Start with a pilot", marker: "Pilot", section: "Review <points>", items: [
+        { label: "Scope", text: "Start small", seq: 3 },
+        { kind: "aside", label: "Limit", text: "One site", seq: 4 },
+        { kind: "action", label: "<img>", text: "Follow up", seq: 5 }] },
+      { heading: "Terms", marker: "Terms & fees", layout: "paragraph", items: [
+        { label: "Price", text: "Use the current rate", seq: 1 },
+        { kind: "verify", label: "Date", text: "<script>check</script>", seq: 2 }] },
     ] };
-  const render = (patch, content = notes) => meetingDocument(content, { elapsedMs: 90000, topicStarts: [0, 30000], overviewMs: 0,
-    times: [0, 10000, 30000, 45000], pauses: [], ...patch }, 14,
-    { foreground: "#111", foregroundMuted: "#555", border: "#ccc", surface1: "#eee" },
-    { topics: "Topics", distribution: "Discussion time", verify: "Verify", actions: "Follow-up" }, false);
+  const render = (patch, content = notes) => meetingDocument(content, { elapsedMs: 90000, overviewMs: 30000,
+    times: [30000, 45000, 48000, 10000, 20000], pauses: [{ from: 21000, to: 25000 }], ...patch }, 14,
+    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
   const html = render({});
   assert.match(html, /Decide &lt;today&gt;/);
-  assert.match(html, /Discussion time/);
-  assert.match(html, /flex:30000.*flex:60000/s);
-  assert.match(html, /00:30–01:30/);
-  assert.match(html, /Verify.*&lt;script&gt;check.*00:45.*Follow-up.*&lt;img&gt;.*Follow up.*00:10/s);
+  assert.match(html, /Discussion.*Terms &amp; fees.*00:10.*Pilot.*00:30.*Review &lt;points&gt;/s);
+  assert.match(html, /Review &lt;points&gt;.*Start small.*00:30.*Limit.*One site.*00:45.*Terms.*current rate.*00:10.*Verify.*&lt;script&gt;check.*00:20.*Follow-up.*&lt;img&gt;.*Follow up.*00:48/s);
+  assert.equal(html.split("Follow up").length, 2);
   assert.doesNotMatch(html, /<(script|img|iframe|link|a)\b|url\(/i);
-  const onlyAction = { ...notes.topics[0], items: notes.topics[0].items.slice(1) };
-  const grouped = render({ times: [10000, 30000, 45000] }, { ...notes, topics: [onlyAction, notes.topics[1]] });
-  assert.match(grouped, /Follow up.*00:10/s);
-  assert.doesNotMatch(grouped, /Discussion time/);
-  for (const patch of [{ gap: true }, { originalMissing: true }, { pauses: [{ from: 5, to: 20 }] },
-    { topicStarts: [0, 0] }, { topicStarts: [0, 100000] }, { topicStarts: undefined },
-    { availableFrom: 2 }, { times: [0, 40000, 30000, 45000] }, { times: [0, 10000, 25000, 45000] }]) {
-    const incomplete = render(patch);
-    assert.doesNotMatch(incomplete, /Discussion time/);
-    assert.match(incomplete, /Start soon/);
-  }
+  const action = { heading: "Work", items: [notes.topics[0].items[2]] };
+  const grouped = render({ times: [48000, 10000, 20000] }, { topics: [action, notes.topics[1]] });
+  assert.match(grouped, /current rate.*Follow up.*00:48/s);
+  assert.doesNotMatch(grouped, /Discussion/);
+  const untimed = render({ times: undefined, overviewMs: undefined });
+  assert.match(untimed, /Start small.*One site.*current rate.*Follow up/s);
+  assert.doesNotMatch(untimed, /<time>|Discussion/);
+});
+
+test("timeline-only context remains readable when a timeline cannot be formed", async () => {
+  const { meetingDocument } = await import("../client/meeting-document.ts");
+  const notes = { topics: [{ heading: "Introductions", layout: "timeline",
+    items: [{ label: "Chair", text: "Sam moderated", seq: 1 }] }] };
+  const html = meetingDocument(notes, { times: [0], pauses: [], elapsedMs: 8000 }, 14,
+    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, true);
+  assert.match(html, /Introductions.*Sam moderated.*00:00/s);
 });
 
 test("only the original listener can publish one timestamped card after the Skill loads", async t => {
@@ -1079,10 +1099,10 @@ test("only the original listener can publish one timestamped card after the Skil
   assert.deepEqual(previews[0].item.data.times, [65000]);
   assert.equal(sessions.status(alice, id).published, true);
   const html = meetingDocument(notes, previews[0].item.data, 14, { foreground: "#111", foregroundMuted: "#222", border: "#ccc" },
-    { topics: "Topics", distribution: "Discussion time", verify: "Verify", actions: "Follow-up" }, false);
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
   assert.match(html, /&lt;script&gt;/);
   assert.doesNotMatch(html, /<(script|img|iframe|link|a)\b|url\(/i);
-  assert.match(html, /00:01:05/);
+  assert.match(html, /<time>01:05<\/time>/);
 });
 
 test("cancelling the launch turn before first read cannot transfer it to another turn", async t => {
@@ -1313,6 +1333,57 @@ function localLine(line, text) {
   return { line, text, source: "mic", offsetMs: line * 1000, native: JSON.stringify({ text, source: "mic" }) };
 }
 
+test("the meeting console follows a pending recap through rereads and retries until publication", async t => {
+  const { tail, sessions, owner, id, act, pull, publish, sends } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "周五确认"));
+  await act("end");
+  await settle();
+  assert.equal(sessions.current(owner), id);
+  assert.equal(sessions.current(bob), undefined);
+  assert.equal((await pull()).originalComplete, true);
+  assert.equal(sessions.current(owner), id);
+  sessions.turnEnded(owner.agentId, owner.turnId, false);
+  assert.equal(sessions.current(owner), id);
+  assert.equal(sends.length, 1);
+  await act("reconnect");
+  owner.turnId = "retry";
+  assert.equal((await pull()).originalComplete, true);
+  assert.equal(sessions.current(owner), id);
+  const notes = { title: "评审", topics: [{ heading: "安排", items: [{ seq: 1, label: "日期", text: "周五" }] }] };
+  assert.ok(!(await publish(notes)).isError);
+  assert.equal(sessions.current(owner), undefined);
+});
+
+test("an empty meeting needs no recap", async t => {
+  const { sessions, owner, act, sends } = await listenerFixture(t, { local: true });
+  await act("end");
+  assert.equal(sessions.current(owner), undefined);
+  assert.equal(sends.length, 0);
+});
+
+test("a lost segment and the integrity of the surviving originals are reported separately", async t => {
+  const { tail, sessions, owner, id, act, pull } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "第一句"), localLine(3, "第三句"));
+  await act("end");
+  await settle();
+  const original = await pull();
+  assert.equal(original.originalComplete, false);
+  assert.equal(original.originalRead, 2);
+  const { recap } = sessions.status(owner, id);
+  assert.equal(recap.gap, true);
+  assert.deepEqual(recap.gaps, [{ from: 1000, to: 3000 }]);
+  assert.ok(!recap.originalMissing);
+});
+
+test("a new meeting takes priority over pending notes", async t => {
+  const { tail, sessions, owner, act, id } = await listenerFixture(t, { local: true });
+  tail.push(localLine(1, "周五确认"));
+  await act("end");
+  assert.equal(sessions.current(owner), id);
+  const next = sessions.propose(owner);
+  assert.equal(sessions.current(owner), next.id);
+});
+
 test("local called mode stays idle, reads only on a bound mention and wakes again for the complete recap", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const { feed, tail, sessions, owner, id, sends, act, pull, publish } = await listenerFixture(t, { local: true, mode: "called" });
@@ -1354,26 +1425,43 @@ test("local called mode stays idle, reads only on a bound mention and wakes agai
   assert.equal((await publish({ title: "确认", topics: [{ heading: "发布", items: [{ label: "时间", text: "周五", seq: 62 }] }] })).isError, undefined);
 });
 
-for (const mode of ["listen", "join"]) test("local " + mode + " batches speech and coalesces queued work on stop", async t => {
+test("local listen mode streams to the viewer and only wakes the Bot for the complete recap", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode });
-  feed.push(localLine(1, "第一句"));
+  const { feed, tail, sessions, sends, act, call, pull } = await listenerFixture(t, { local: true });
+  feed.push(localLine(1, "Da5id，先听一下。"));
+  await sessions.poll();
+  t.mock.timers.tick(90_000);
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 0);
-  t.mock.timers.tick(60_000);
+  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 2, "讨论")));
+  await sessions.poll();
+  await settle();
+  assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript.nextSeq, 13);
+  assert.equal(sends.length, 0);
+  tail.push(localLine(14, "周五确认"));
+  await act("end");
+  await settle();
+  assert.equal(sends.length, 1);
+  const original = await pull();
+  assert.equal(original.phase, "original");
+  assert.equal(original.originalRead, 14);
+  assert.equal(original.lines.at(-1).text, "周五确认");
+  assert.equal(original.originalComplete, true);
+});
+
+test("called mode queues a second mention behind the first turn and reuses it for the recap", async t => {
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(localLine(1, "Da5id，你怎么看？"));
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 1);
-  const batch = await pull();
-  assert.equal(batch.batchComplete, true);
-  assert.equal(batch.lines.length, 1);
-  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 2, "新内容")));
+  assert.equal((await pull()).batchComplete, true);
+  feed.push(localLine(2, "Da5id，还需要确认什么？"));
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 1);
   sessions.turnEnded(owner.agentId, owner.turnId);
-  await sessions.poll();
   await settle();
   assert.equal(sends.length, 2);
   await act("end");
@@ -1382,7 +1470,7 @@ for (const mode of ["listen", "join"]) test("local " + mode + " batches speech a
   owner.turnId = "next";
   const original = await pull();
   assert.equal(original.phase, "original");
-  assert.equal(original.originalRead, 13);
+  assert.equal(original.originalRead, 2);
 });
 
 test("a name split by the recognizer wakes the same Bot and cancellation still permits a recap", async t => {
@@ -1403,15 +1491,15 @@ test("a name split by the recognizer wakes the same Bot and cancellation still p
   assert.equal((await pull()).originalRead, 2);
 });
 
-test("switching out of called mode only batches new speech and waits for a live turn to finish before recap", async t => {
-  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+test("switching to called mode only matches new speech and waits for a live turn to finish before recap", async t => {
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "listen" });
   feed.push(...Array.from({ length: 20 }, (_, i) => localLine(i + 1, "旁白")));
   await sessions.poll();
-  await act("mode", { mode: "listen" });
+  await act("mode", { mode: "called" });
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 0);
-  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 21, "讨论")));
+  feed.push(localLine(21, "Da5id，请确认日期。"));
   await sessions.poll();
   await settle();
   assert.equal((await pull()).lines[0].seq, 21);
@@ -1422,5 +1510,32 @@ test("switching out of called mode only batches new speech and waits for a live 
   await settle();
   owner.turnId = "recap";
   assert.equal(sends.length, 2);
-  assert.equal((await pull()).originalRead, 32);
+  assert.equal((await pull()).originalRead, 21);
+});
+
+test("a new mention after cancellation wakes the Bot, switching to listen clears pending mentions", async t => {
+  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  feed.push(localLine(1, "Da5id，今天发布吗？"));
+  await sessions.poll();
+  await settle();
+  await pull();
+  sessions.turnEnded(owner.agentId, owner.turnId, false);
+  feed.push(localLine(2, "先等等。"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 1);
+  feed.push(localLine(3, "Da5id，明天呢？"));
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 2);
+  owner.turnId = "second";
+  assert.equal((await pull()).batchComplete, true);
+  feed.push(localLine(4, "Da5id，下周呢？"));
+  await sessions.poll();
+  await act("mode", { mode: "listen" });
+  sessions.turnEnded(owner.agentId, owner.turnId);
+  await act("mode", { mode: "called" });
+  await sessions.poll();
+  await settle();
+  assert.equal(sends.length, 2);
 });

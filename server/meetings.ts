@@ -4,7 +4,7 @@ import { clearInterval, setInterval, clearTimeout, setTimeout } from "node:timer
 import { hostname } from "node:os";
 import { defaultMinutesLanguage, type MinutesLanguage } from "../shared/minutes-language.ts";
 import { createSerialQueue } from "./serial-queue.ts";
-import { meetingIssue, type MeetingAction, type MeetingNotes, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings.ts";
+import { meetingIssue, pendingMeetingRecap, type MeetingAction, type MeetingNotes, type MeetingRecap, type MeetingSnapshot } from "../shared/meetings.ts";
 
 export type MeetingOwner = { agentId: string; botId: string; name: string; turnId?: string };
 export type TranscriptLine = { source?: "mic" | "system"; line: number; text: string; offsetMs: number; original?: string; native?: string };
@@ -47,10 +47,10 @@ export class UnconfirmedStop extends Error {
 }
 
 type DraftOptions = Pick<MeetingSnapshot, "environment" | "mode" | "title">;
-type Notify = (messageId: string, reason: "called" | "batch" | "recap") => Promise<void>;
+type Notify = (messageId: string, reason: "called" | "recap") => Promise<void>;
 type Run = {
   watchers?: Set<() => void>;
-  follow?: { notify: Notify; modeStart: number; since?: number; mention?: number; until?: number; delivered?: boolean };
+  follow?: { notify: Notify; modeStart: number; mention?: number; until?: number; delivered?: boolean };
   controller: AbortController;
   autoTitle?: boolean;
   parts: { segment: number; start: number; end: number; result: Promise<Processed | undefined> }[];
@@ -173,10 +173,18 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   function current(owner: MeetingOwner) {
     if (active && !active.revoked && owned(owner, active.view.id) === active) return active.view.id;
+    let recap: string | undefined;
     for (const [id, run] of runs) {
-      if (owned(owner, id) === run && !run.revoked && run.expires >= Date.now() &&
-          (run.view.state === "draft" || run.view.state === "processing")) return id;
+      if (owned(owner, id) !== run || run.revoked || run.expired || run.expires < Date.now()) continue;
+      if (run.view.state === "draft" || run.view.state === "processing") return id;
+      if (run.view.state === "done" && pendingMeetingRecap(visible(run))) recap = id;
     }
+    return recap;
+  }
+
+  function replayPublished(owner: MeetingOwner, id: string) {
+    const run = owned(owner, id);
+    if (driver.simulated && driver.local && run?.view.state === "done") run.view.published = true;
   }
 
   function status(owner: MeetingOwner, id: string) {
@@ -206,7 +214,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (run.follow) {
       run.follow.delivered = false;
       run.follow.until = run.log.count;
-      run.follow.since = run.follow.mention = undefined;
+      run.follow.mention = undefined;
     }
     run.request = randomUUID();
     run.turnId = undefined;
@@ -229,17 +237,12 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       if (!run.view.recap?.hasText) return;
       run.originalSeq = 0;
     } else {
-      if (run.view.state !== "active" || run.view.listener === "interrupted" || run.log.count <= run.confirmedSeq) return;
-      run.confirmedSeq = Math.max(run.confirmedSeq, follow.modeStart);
-      if (run.view.mode === "called") {
-        if (!follow.mention) return;
-        run.confirmedSeq = Math.max(run.confirmedSeq, follow.mention - 6);
-      } else if (run.log.count - run.confirmedSeq < 12 &&
-          (follow.since === undefined || Date.now() - follow.since < 60_000)) return;
+      if (run.view.state !== "active" || run.view.mode !== "called" || !follow.mention) return;
+      run.confirmedSeq = Math.max(run.confirmedSeq, follow.modeStart, follow.mention - 6);
       run.offeredSeq = run.confirmedSeq;
     }
     const messageId = requestTurn(run);
-    void follow.notify(messageId, recap ? "recap" : run.view.mode === "called" ? "called" : "batch")
+    void follow.notify(messageId, recap ? "recap" : "called")
       .catch(() => launchFailed(run.owner, run.view.id, messageId));
   }
 
@@ -384,16 +387,16 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
       run.originalSeq = nextSeq;
       if (lines.length !== rows.length || log.failed) run.view.originalMissing = true;
       const final = !hasMore || (log.failed && (nextSeq >= log.committed || !rows.length));
-      const complete = final && run.originalRead > 0 && run.originalRead === log.count && !run.view.originalMissing && !run.view.gap;
+      const verified = run.originalRead > 0 && run.originalRead === log.count && !run.view.originalMissing;
       if (final) {
         if (run.view.recap) {
           run.view.recap.hasText = run.originalRead > 0;
-          if (!complete && log.count > 0) run.view.recap.originalMissing = true;
+          if (!verified && log.count > 0) run.view.recap.originalMissing = true;
         }
         await finish(run, "finished");
       }
       return { ...common, lines, nextSeq, hasMore: !final, nextPhase: "original", final,
-        source: driver.local ? "Doubao" : run.finalLog ? "Minutes transcript" : "Minutes JSONL", rejectedSegments: [...run.rejectedSegments], originalRead: run.originalRead, originalComplete: complete };
+        source: driver.local ? "Doubao" : run.finalLog ? "Minutes transcript" : "Minutes JSONL", rejectedSegments: [...run.rejectedSegments], originalRead: run.originalRead, originalComplete: final && verified && !run.view.gap };
     } catch (error) {
       await finish(run, "interrupted");
       throw error;
@@ -484,18 +487,15 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     await run.log.append(batch);
     if (!batch.length) return;
     notifyTranscript(run);
-    if (run.follow) {
-      run.follow.since ??= Date.now();
-      if (run.view.mode === "called") {
-        const name = spokenName(run.view.name);
-        for (const [index, row] of batch.entries()) {
-          if (!name || run.follow.mention) break;
-          const prior = batch[index - 1] ?? previous;
-          const adjacent = prior && prior.seq > run.follow.modeStart && prior.segment === row.segment &&
-            prior.source === row.source && prior.line + 1 === row.line && row.elapsedMs - prior.elapsedMs <= 5500;
-          const prefix = adjacent && name.length > 1 ? spokenName(prior.text).slice(1 - name.length) : "";
-          if ((prefix + spokenName(row.text)).includes(name)) run.follow.mention = row.seq;
-        }
+    if (run.follow && run.view.mode === "called") {
+      const name = spokenName(run.view.name);
+      for (const [index, row] of batch.entries()) {
+        if (!name || run.follow.mention) break;
+        const prior = batch[index - 1] ?? previous;
+        const adjacent = prior && prior.seq > run.follow.modeStart && prior.segment === row.segment &&
+          prior.source === row.source && prior.line + 1 === row.line && row.elapsedMs - prior.elapsedMs <= 5500;
+        const prefix = adjacent && name.length > 1 ? spokenName(prior.text).slice(1 - name.length) : "";
+        if ((prefix + spokenName(row.text)).includes(name)) run.follow.mention = row.seq;
       }
     }
     run.wake?.();
@@ -772,7 +772,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
           if (state === "active" || state === "paused" || state === "interrupted") {
             if (run.follow && run.view.mode !== control.mode) {
               run.follow.modeStart = run.log.count;
-              run.follow.mention = run.follow.since = undefined;
+              run.follow.mention = undefined;
             }
             run.view.mode = control.mode;
             transition(run, state, run.view.issue);
@@ -859,5 +859,5 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     if (active?.segment) throw new Error("Meeting stop unconfirmed. Check the recording host.");
   }
 
-  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, current, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
+  return { simulated: driver.simulated, local: driver.local, model: driver.model, propose, current, status, act, watch, bindTurn, awaitingTurn: (id: string) => pending(id).length > 0, skillLoaded, preview, replayPublished, follow, launch, launchFailed, turnEnded, listen, read: readOwned, poll, revoke, revokeBot, disconnect, dispose };
 }

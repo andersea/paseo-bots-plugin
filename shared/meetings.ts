@@ -4,7 +4,7 @@ import { connectLocale } from "./connect.ts";
 import { minutesLanguage, minutesOutput } from "./minutes-language.ts";
 
 export const meetingEnvironment = z.enum(["online", "offline"]);
-export const meetingMode = z.enum(["listen", "called", "join"]);
+export const meetingMode = z.enum(["listen", "called"]);
 export const meetingState = z.enum(["draft", "cancelled", "checking", "active", "interrupted", "stopping", "processing", "stopFailed", "paused", "done"]);
 export const meetingIssue = z.enum(["busy", "disconnected", "unsupported", "model", "permission", "source", "binding", "interrupted", "stop", "stale"]);
 // Cc is U+0000–U+001F and U+007F–U+009F. Spell it out: tool schemas reject \p{}.
@@ -25,13 +25,20 @@ const gaps = z.array(z.object({ source, from: z.number(), to: z.number() }).null
 const seq = z.int().positive();
 const heading = z.string().trim().min(1).max(160);
 const item = z.strictObject({
-  kind: z.enum(["action", "verify"]).optional(),
+  kind: z.enum(["action", "verify", "aside"]).optional(),
   label: z.string().trim().min(1).max(60), text: z.string().trim().min(1).max(1200), seq,
 });
-const topic = z.strictObject({ heading, startSeq: seq.optional(), items: z.array(item).min(1).max(20) });
+const topic = z.strictObject({
+  heading, startSeq: seq.optional(), items: z.array(item).min(1).max(20),
+  marker: z.string().trim().min(1).max(32).optional(), section: heading.optional(),
+  layout: z.enum(["feature", "paragraph", "timeline"]).optional(),
+});
 export const meetingNotes = z.strictObject({
   title: heading, topics: z.array(topic).min(1).max(20),
-  overview: z.strictObject({ headline: heading, summary: z.string().trim().min(1).max(600), seq }).optional(),
+  overview: z.strictObject({
+    headline: heading, summary: z.string().trim().min(1).max(600), seq,
+    illustration: z.enum(["document", "inventory"]).optional(),
+  }).optional(),
 });
 export type MeetingNotes = z.infer<typeof meetingNotes>;
 export const meetingRecap = z.object({
@@ -81,3 +88,8 @@ export const meetingRpc = defineRpc({
 export type MeetingAction = z.infer<typeof meetingAction>;
 export type MeetingSnapshot = z.infer<typeof meetingSnapshot>;
 export type MeetingRecap = z.infer<typeof meetingRecap>;
+
+export function pendingMeetingRecap(meeting: MeetingSnapshot) {
+  return meeting.state === "done" && !!meeting.recap?.hasText && !meeting.published &&
+    (meeting.listener !== "interrupted" || !!meeting.canReconnect);
+}
