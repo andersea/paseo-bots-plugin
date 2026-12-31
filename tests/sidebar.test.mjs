@@ -1951,3 +1951,19 @@ test("a small upward scroll holds the transcript until the reader returns to the
   assert.equal(jumps, 1);
   client.clear();
 });
+
+test("Composio reviews show the account, tool and arguments before confirmation", () => {
+  const { ObsidianReview } = loadModule(resolve(import.meta.dirname, "../client/obsidian-review"));
+  const client = new QueryClient();
+  const change = { operation: "composio", account: "demo@example.test", tool: "SLACK_POST_MESSAGE", args: '{"text":"Hello team"}' };
+  function render(state) {
+    client.setQueryData(["obsidian-review", "host", "agent", "demo"], { state });
+    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ObsidianReview,
+      { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo", change } } })));
+  }
+  const pending = render("pending");
+  for (const value of [change.account, change.tool, "Hello team", "obsidianConfirm", "cancel"]) assert.ok(pending.includes(value), pending);
+  assert.match(render("done"), /composioDone/);
+  assert.match(render("unknown"), /composioUnknown/);
+  client.clear();
+});

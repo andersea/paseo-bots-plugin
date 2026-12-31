@@ -29,7 +29,7 @@ export const discoveredTool = z.object({
 });
 export type DiscoveredTool = z.infer<typeof discoveredTool>;
 export type ConnectArgs = Record<string, unknown>;
-export type ProviderContext = { signal: AbortSignal; root: string };
+export type ProviderContext = { signal: AbortSignal; root: string; composioMode?: "review" | "confirmed" };
 export type AuthorizationContext = ProviderContext & {
   locale: ConnectLocale;
   onUrl(url: string): void;

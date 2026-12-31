@@ -16,7 +16,10 @@ export const obsidianWrite = z.discriminatedUnion("operation", [
 export type ObsidianWrite = z.infer<typeof obsidianWrite>;
 
 export const obsidianReviewKind = "bot-obsidian-review";
-export const obsidianReviewCard = z.object({ id: z.uuid(), change: obsidianWrite });
+export const reviewChange = z.union([obsidianWrite, z.strictObject({
+  operation: z.literal("composio"), botId: z.string(), account: z.string(), tool: z.string(), args: z.string().max(24_000),
+})]);
+export const obsidianReviewCard = z.object({ id: z.uuid(), change: reviewChange });
 export const obsidianReviewState = z.enum(["pending", "done", "cancelled", "conflict", "unknown", "observed", "connection_changed", "failed"]);
 export type ObsidianReviewState = z.infer<typeof obsidianReviewState>;
 
