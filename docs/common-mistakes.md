@@ -95,3 +95,9 @@ Run `node --experimental-strip-types --test tests/schedule-main-chat.test.mjs` t
 Clearing a model, thinking level, or mode can leave explicit `undefined` fields in a selection. Optional schema fields can retain those keys, which the host rejects when validating a JSON write. Omit unset fields at the settings boundary for both immediate and queued saves. Preserve explicit values such as `false` and `null`.
 
 For [Issue #169](https://github.com/zwmmm/paseo-bots-plugin/issues/169), run `node --experimental-strip-types --test tests/memory-tools.test.mjs` to check the host write contract. Select a custom memory extraction model and reload settings to verify the provider and model persist.
+
+## Gating mailbox ownership on private MCP verification
+
+Private MCP trust and mailbox attribution are separate decisions. A bound main chat keeps its Bot mailbox even when the Bot's private MCP verification is still pending; only private MCP attachment and MCP edits need that verification. Resolve mailbox ownership without the private MCP flag so the Bot's default mailbox and review exemptions still apply. Do not clear `mcpMainUnverified` to fix mailbox scope, because that would misstate MCP trust. Check that `mailboxOwner()` accepts only a bound main chat and never bypasses schedule, event, delegation or background filtering, including a Bot with a private MCP configuration.
+
+For [Issue #180](https://github.com/zwmmm/paseo-bots-plugin/issues/180), run `node --experimental-strip-types --test tests/mail-review.test.mjs` and check the case named "a bound main chat keeps the Bot mailbox while private MCP is unverified".

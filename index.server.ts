@@ -276,6 +276,21 @@ export default function contribute(server: PluginServerContext) {
     return Boolean(agent.workspaceId && bot.mcpChatWorkspaceId === agent.workspaceId && bot.mcpSecondaryChats?.includes(agent.id));
   }
 
+  function plainForegroundChat(agent: AgentIdentity) {
+    return !(agent.metadata?.[unverifiedHubLaunch] === true ||
+      agent.metadata?.[EXTRACTOR_METADATA_KEY] !== undefined ||
+      agent.metadata?.[EVENT_RUN_KEY] !== undefined ||
+      agent.metadata?.[scheduleRunKey] !== undefined ||
+      agent.labels?.["paseo.schedule-id"] || agent.labels?.["paseo.schedule-run"] ||
+      hasDelegationMarkers(agent) || agent.background || agent.parentAgentId ||
+      agent.labels?.["paseo.parent-agent-id"]);
+  }
+
+  function boundMainChat(store: Awaited<typeof ready>, bots: Assistant[], agent: AgentIdentity, unverified: boolean) {
+    return bots.find((item) => agent.cwd === store.workspace(item.id) && !item.history.includes(agent.id) &&
+      (openingBots.get(item.id) === agent.id || (Boolean(item.mcpMainUnverified) === unverified && item.agentId === agent.id)));
+  }
+
   async function canReuseMain(bot: Assistant, agent: AgentIdentity) {
     return !bot.mcpMainUnverified || isVerifiedSecondaryChat(bot, agent) || (await (await ready).readMcp(bot.id)).revision === 0;
   }
@@ -319,9 +334,8 @@ export default function contribute(server: PluginServerContext) {
       }
       return { bot: owners[0], writable: false };
     }
-    if (agent.background || agent.parentAgentId || agent.labels?.["paseo.parent-agent-id"]) return;
-    const bot = bots.find((item) => agent.cwd === store.workspace(item.id) && !item.history.includes(agent.id) &&
-      (openingBots.get(item.id) === agent.id || (!item.mcpMainUnverified && item.agentId === agent.id)));
+    if (!plainForegroundChat(agent)) return;
+    const bot = boundMainChat(store, bots, agent, false);
     if (bot) return { bot, writable: true };
     const workspaceId = agent.workspaceId;
     if (!workspaceId) return;
@@ -2563,15 +2577,24 @@ export default function contribute(server: PluginServerContext) {
         ...(admission && { [mcpChatAdmission]: admission }) },
     };
   });
+  async function mailboxOwner(agent: AgentIdentity, launchReason?: string) {
+    const owner = await mcpOwner(agent, launchReason);
+    if (owner) return owner;
+    if (!plainForegroundChat(agent)) return;
+    const store = await ready;
+    const bot = boundMainChat(store, await store.list(), agent, true);
+    return bot && { bot, writable: true };
+  }
+
   async function mailCaller(agent: AgentIdentity, expected: string) {
     if (!agent.workspaceId || agent.archivedAt || hasDelegationMarkers(agent) || agent.parentAgentId ||
         agent.labels?.["paseo.parent-agent-id"]) return;
-    const owner = await mcpOwner(agent);
+    const owner = await mailboxOwner(agent);
     if (owner?.bot.id === expected) return owner;
   }
 
   async function mailboxScope(agent: AgentIdentity) {
-    return (await mcpOwner(agent))?.bot.id ?? HOST_MAIL_SCOPE;
+    return (await mailboxOwner(agent))?.bot.id ?? HOST_MAIL_SCOPE;
   }
 
   function mailTool<Input extends z.ZodType>(
@@ -2634,7 +2657,7 @@ export default function contribute(server: PluginServerContext) {
         if (input.action === "connect") {
           const draftId = randomUUID();
           const result = { draftId, status: "awaiting_confirmation", ...(input.address && { address: input.address }) };
-          if (foregroundDelegationSource(agent) && !hasDelegationMarkers(agent) && await mcpOwner(agent)) {
+          if (foregroundDelegationSource(agent) && !hasDelegationMarkers(agent) && await mailboxOwner(agent)) {
             connectAgent.publishAfterTurn(agent.id, { type: "plugin", id: draftId, kind: MAIL_CARD_KIND, version: 1,
               data: { kind: "connect", id: draftId, ...(input.address && { address: input.address }) } });
             return { text: JSON.stringify(result) };
@@ -2732,7 +2755,7 @@ export default function contribute(server: PluginServerContext) {
     }),
     async execute({ actionId, connectionId, sender: requestedSender, recipients, draft, attachments }, { agent, paseo }) {
       try {
-        const owner = await mcpOwner(agent, "refresh");
+        const owner = await mailboxOwner(agent, "refresh");
         const bot = owner?.bot;
         const scopeId = bot?.id ?? HOST_MAIL_SCOPE;
         const sender = await mailSend;

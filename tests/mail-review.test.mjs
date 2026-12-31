@@ -403,6 +403,32 @@ test("chat, schedule and event sends require review unless the host configured t
   assert.equal(sent.at(-1).message.subject, "Select exempt sender");
   assert.equal((await call({ op: "update", profile: { defaultMailboxId: sender } })).bot.defaultMailboxId, sender);
   assert.equal((await setExemptions([])).error, undefined);
+  await t.test("a bound main chat keeps the Bot mailbox while private MCP is unverified", async () => {
+    const file = join(root, "assistants.json");
+    const original = await readFile(file, "utf8");
+    await createStore(root).writeMcp(botId, 0, { revision: 1, servers: [] });
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    saved.find(({ id }) => id === botId).mcpMainUnverified = true;
+    await writeFile(file, JSON.stringify(saved, null, 2));
+    try {
+      const result = (await chat({ ...request, draft: { ...request.draft, subject: "Unverified main" } })).structuredContent;
+      assert.equal(result.status, "awaiting_confirmation");
+      assert.equal(result.needsSender, false);
+      assert.equal((await preview(result.operationId)).delivery.from, "work@example.invalid");
+      await review(result.operationId, { action: "cancel" });
+      assert.equal((await setExemptions(["sendChat"])).error, undefined);
+      const exempt = (await chat({ ...request, draft: { ...request.draft, subject: "Unverified exempt" } })).structuredContent;
+      assert.equal(exempt.status, "queued");
+      assert.equal(exempt.needsSender, false);
+      const deliveries = JSON.parse(await readFile(join(root, "mail", "delivery.json"), "utf8")).deliveries;
+      assert.equal(deliveries.find(({ operationId }) => operationId === exempt.operationId).botId, botId);
+      for (let attempt = 0; attempt < 50 && !sent.some(({ message }) => message.subject === "Unverified exempt"); attempt++) await delay(20);
+      assert.ok(sent.some(({ message }) => message.subject === "Unverified exempt"));
+    } finally {
+      await setExemptions([]);
+      await writeFile(file, original);
+    }
+  });
 
   const beforeRevoke = (await chat(request)).structuredContent;
   const authorizedRevision = (await preview(beforeRevoke.operationId)).delivery.revision;
@@ -422,5 +448,5 @@ test("chat, schedule and event sends require review unless the host configured t
   assert.equal(await mailStatus(), "reauthorize");
   await call({ op: "mail-settings", change: { action: "remove", id: other } });
   assert.equal(await mailStatus(), "disconnected");
-  assert.equal(sent.length, 7);
+  assert.equal(sent.length, 8);
 });
