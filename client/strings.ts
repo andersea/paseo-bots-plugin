@@ -257,7 +257,7 @@ export const translations = {
   connectApps: ["Connect apps", "앱 연결", "连接应用"],
   connectIntro: ["Manage app connections on this host.", "이 호스트의 앱 연결을 관리합니다.", "管理此主机上的应用连接。"],
   connectComposioDescription: ["Use connected apps through Composio", "Composio로 연결된 앱 사용", "通过 Composio 使用已连接的应用"],
-  connectComposioPrivacy: ["All Bots can read. Only selected Bots can request writes. Each write needs your approval. Inputs and results pass through Composio.", "모든 Bot은 읽을 수 있습니다. 지정된 Bot만 쓰기를 요청할 수 있으며 매번 승인이 필요합니다. 입력과 결과는 Composio를 거칩니다.", "所有 Bot 都能读取。只有指定的 Bot 能申请写入，每次都需你确认。参数和结果会经过 Composio。"],
+  connectComposioPrivacy: ["All Bots can read. Each write needs your approval. Inputs and results pass through Composio.", "모든 Bot은 읽을 수 있습니다. 쓰기는 매번 승인이 필요합니다. 입력과 결과는 Composio를 거칩니다.", "所有 Bot 都能读取。每次写入都需你确认。参数和结果会经过 Composio。"],
   connectComposioDisconnect: ["All Bots on this host will lose access through Composio. App authorizations in Composio will stay in place.", "이 호스트의 모든 Bot이 Composio를 통한 액세스 권한을 잃습니다. Composio의 앱 권한은 유지됩니다.", "此主机上的所有 Bot 将无法通过 Composio 使用应用。网页端的应用授权会保留。"],
   connectComposioAccount: ["Account", "인증된 계정", "授权账号"],
   connectComposioScroll: ["Scroll down to see more", "아래로 스크롤하여 더 보기", "向下滚动查看更多"],

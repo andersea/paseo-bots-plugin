@@ -76,6 +76,7 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       const config = JSON.parse(options.body);
       assert.equal(config.user_id, "demo-user");
       controls.session = config;
+      if (controls.sessionDelay) await delay(controls.sessionDelay);
       assert.equal(config.manage_connections.enable, false);
       assert.equal(config.workbench.enable, false);
       assert.equal(config.proxy_execute.enable, false);
@@ -110,7 +111,7 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
   return { root, controls, connect, state };
 }
 
-test("Composio keeps the consumer credential on the host and shares scoped, read-only MCP access", async (t) => {
+test("Composio keeps the consumer credential on the host and shares scoped MCP access", async (t) => {
   const { root, controls, connect, state } = await fixture(t);
   await connect.begin("composio", "en");
   const waiting = await state("waiting");
@@ -130,10 +131,10 @@ test("Composio keeps the consumer credential on the host and shares scoped, read
   await assert.rejects(connect.details("composio", connected.revision));
   controls.appsDown = false;
   const [botOne, botTwo] = await Promise.all([connect.tools("composio"), connect.tools("composio")]);
-  assert.deepEqual(botOne.map(({ name }) => name), [readTool]);
-  assert.deepEqual(botTwo.map(({ name }) => name), [readTool]);
+  assert.deepEqual(botOne.map(({ name }) => name), [readTool, "GITHUB_DELETE_A_REPOSITORY"]);
+  assert.deepEqual(botTwo.map(({ name }) => name), [readTool, "GITHUB_DELETE_A_REPOSITORY"]);
   for (const denied of [
-    "GITHUB_DELETE_A_REPOSITORY", "GMAIL_SEND_EMAIL", "GMAIL_DELETE_EMAIL",
+    "GMAIL_SEND_EMAIL", "GMAIL_DELETE_EMAIL",
     "COMPOSIO_MULTI_EXECUTE_TOOL", "COMPOSIO_REMOTE_WORKBENCH", "COMPOSIO_PROXY_EXECUTE",
   ]) {
     await assert.rejects(connect.read("composio", denied, {}), /CONNECT_TOOL_DENIED/);
@@ -178,7 +179,7 @@ test("Composio reports browser approval timeout and allows an explicit retry", a
   await state("connected");
 });
 
-test("two verified Bot chats read one Composio connection, deny writes and lose access on disconnect", async (t) => {
+test("two verified Bot chats read one Composio connection, stage writes and lose access on disconnect", async (t) => {
   const { root, controls, connect, state } = await fixture(t);
   const handlers = new Map();
   const agents = [{ id: "bot-one", provider: "pi" }, { id: "bot-two", provider: "future-provider" }];
@@ -192,11 +193,11 @@ test("two verified Bot chats read one Composio connection, deny writes and lose 
   await state("connected");
   for (const agent of agents) {
     const listing = await call(agent, "discover");
-    assert.deepEqual(JSON.parse(listing.text).tools.map(({ name }) => name), [readTool]);
+    assert.deepEqual(JSON.parse(listing.text).tools.map(({ name }) => name), [readTool, "GITHUB_DELETE_A_REPOSITORY"]);
     const result = await call(agent, "call", { tool: readTool, args: {} });
     assert.equal(JSON.parse(result.text).content[0].text, "demo-user");
-    const denied = await call(agent, "call", { tool: "GITHUB_DELETE_A_REPOSITORY", args: {} });
-    assert.equal(denied.text, "CONNECT_TOOL_DENIED");
+    const staged = await call(agent, "call", { tool: "GITHUB_DELETE_A_REPOSITORY", args: {} });
+    assert.match(staged.text, /awaiting confirmation/);
   }
   await rpc({ action: "disconnect", app: "composio" });
   for (const agent of agents) {
@@ -281,18 +282,17 @@ test("Composio discovers connected tools and requires one owner confirmation per
   let owner = "sender";
   const api = registerConnectAgent({ handle: ({ name }, handler) => handlers.set(name, handler) },
     Promise.resolve(root), Promise.resolve(connect), async ({ id }) => id === "runner" ? { botId: "sender", reviewAgentId: "a" }
-      : { botId: id === "a" ? owner : "digest", reviewAgentId: id }, undefined, ["sender"]);
+      : { botId: id === "a" ? owner : "digest", reviewAgentId: id });
   const call = (id, tool, args = {}) => api.tool.execute({ app: "composio", task: "Demo",
     ...(tool ? { action: "call", tool, args } : { action: "discover" }) }, { agent: { id }, paseo });
   const names = async id => JSON.parse((await call(id)).text).tools.map(tool => tool.name);
-  assert.deepEqual(await names("b"), ["SLACK_LIST_CHANNELS"]);
-  assert.deepEqual(controls.session.tags, ["readOnlyHint"]);
+  assert.deepEqual(await names("b"), ["SLACK_LIST_CHANNELS", "SLACK_POST_MESSAGE"]);
   assert.deepEqual(controls.session.toolkits, ["slack"]);
   assert.deepEqual(controls.session.preload, { tools: "all" });
   assert.deepEqual(await names("a"), ["SLACK_LIST_CHANNELS", "SLACK_POST_MESSAGE"]);
   assert.equal(controls.session.tags, undefined);
   const write = "SLACK_POST_MESSAGE";
-  assert.equal((await call("b", write)).text, "CONNECT_TOOL_DENIED");
+  assert.match((await call("b", write)).text, /awaiting confirmation/);
   assert.equal((await call("a", readTool)).text, "CONNECT_TOOL_DENIED");
   assert.equal((await call("a", write, { bad: true })).text, "CONNECT_INVALID_ARGUMENTS");
   async function stage() {
@@ -313,6 +313,7 @@ test("Composio discovers connected tools and requires one owner confirmation per
   const background = cards.at(-1);
   assert.equal(background.agentId, "a");
   assert.equal((await handlers.get("obsidian-review")({ action: "confirm", agentId: "a", id: background.id }, { paseo })).state, "done");
+  assert.equal(controls.requests.filter(path => path === "/tool_router/session").length, 1);
   const cancel = await stage();
   await cancel("a", "cancel");
   assert.equal((await cancel()).state, "cancelled");
@@ -333,4 +334,13 @@ test("Composio discovers connected tools and requires one owner confirmation per
   const more = await api.tool.execute({ app: "composio", task: "Demo", action: "discover", offset: first.nextOffset },
     { agent: { id: "b" }, paseo });
   assert.deepEqual([...first.tools, ...JSON.parse(more.text).tools].map(t => t.name), controls.catalog);
+  controls.apps = ["github"];
+  controls.catalog = [readTool];
+  controls.sessionDelay = 40;
+  const before = controls.requests.filter(path => path === "/tool_router/session").length;
+  assert.deepEqual(await Promise.all([names("a"), names("b")]), [[readTool], [readTool]]);
+  assert.equal(controls.requests.filter(path => path === "/tool_router/session").length, before + 1);
+  assert.deepEqual(controls.session.toolkits, ["github"]);
+  controls.apps = [];
+  assert.deepEqual(await names("a"), []);
 });

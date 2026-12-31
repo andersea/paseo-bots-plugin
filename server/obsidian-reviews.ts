@@ -18,12 +18,12 @@ export function createObsidianReviews(root: Promise<string>) {
       await writeJson(await file(id), { agentId, revision, change, state: "pending" }, { flush: true });
     },
     resolve(id: string, agentId: string, action: "status" | "confirm" | "cancel",
-      write: (revision: string, change: z.infer<typeof reviewChange>) => Promise<ObsidianReviewState>, writer?: string) {
+      write: (revision: string, change: z.infer<typeof reviewChange>) => Promise<ObsidianReviewState>, botId: string) {
       return queue(id)(async () => {
         const path = await file(id);
         const saved = savedReview.nullable().parse(await readJson(path, null));
         if (!saved || saved.agentId !== agentId) return undefined;
-        if (saved.change.operation === "composio" && saved.change.botId !== writer) return undefined;
+        if (saved.change.operation === "composio" && saved.change.botId !== botId) return undefined;
         if (saved.state !== "pending" || action === "status") return saved.state === "applying" ? "unknown" : saved.state;
         if (action === "cancel") {
           await writeJson(path, { ...saved, state: "cancelled" }, { flush: true });

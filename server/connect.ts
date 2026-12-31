@@ -276,15 +276,15 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
         return provider.details(credential, context);
       }, revision);
     },
-    tools(id: ConnectApp, composioMode?: "review") {
+    tools(id: ConnectApp) {
       const { app, provider } = resolve(id);
       return access(id, async ({ credential }, context) =>
-        (await provider.tools(app, credential, { ...context, composioMode })).filter(({ name }) => allowed(id, name)));
+        (await provider.tools(app, credential, context)).filter(({ name }) => allowed(id, name)));
     },
-    read(id: ConnectApp, name: string, args: ConnectArgs, composioMode?: ProviderContext["composioMode"], revision?: string) {
+    read(id: ConnectApp, name: string, args: ConnectArgs, revision?: string, confirmed = false) {
       const { app, provider } = resolve(id);
       if (!allowed(id, name)) return Promise.reject(new Error("CONNECT_TOOL_DENIED"));
-      return access(id, ({ credential }, context) => provider.read(app, credential, name, args, { ...context, composioMode }), revision);
+      return access(id, ({ credential }, context) => provider.read(app, credential, name, args, context, confirmed), revision);
     },
   };
 }

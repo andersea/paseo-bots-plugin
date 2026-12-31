@@ -29,7 +29,7 @@ export const discoveredTool = z.object({
 });
 export type DiscoveredTool = z.infer<typeof discoveredTool>;
 export type ConnectArgs = Record<string, unknown>;
-export type ProviderContext = { signal: AbortSignal; root: string; composioMode?: "review" | "confirmed" };
+export type ProviderContext = { signal: AbortSignal; root: string };
 export type AuthorizationContext = ProviderContext & {
   locale: ConnectLocale;
   onUrl(url: string): void;
@@ -38,7 +38,7 @@ export type AuthorizationContext = ProviderContext & {
 export type ConnectProvider = {
   inspect(app: ConnectDefinition, context: ProviderContext): Promise<"ready" | "install_required" | "platform_unsupported">;
   tools(app: ConnectDefinition, credential: ConnectCredential, context: ProviderContext): Promise<DiscoveredTool[]>;
-  read(app: ConnectDefinition, credential: ConnectCredential, name: string, args: ConnectArgs, context: ProviderContext): Promise<unknown>;
+  read(app: ConnectDefinition, credential: ConnectCredential, name: string, args: ConnectArgs, context: ProviderContext, confirmed?: boolean): Promise<unknown>;
   details?(credential: ConnectCredential, context: ProviderContext): Promise<{ apps: ConnectedApp[]; manageUrl: string }>;
   refresh?(app: ConnectDefinition, credential: ConnectCredential, context: ProviderContext): Promise<ConnectCredential>;
   dispose?(credential: ConnectCredential, context: ProviderContext): Promise<void>;
