@@ -55,12 +55,19 @@ export async function discover(client: Client, signal: AbortSignal) {
   return tools;
 }
 
-export async function callDiscoveredTool(client: Client, name: string, args: ConnectArgs, signal: AbortSignal) {
+export async function prepareTool(client: Client, name: string, signal: AbortSignal) {
   const tool = (await discover(client, signal)).find(({ name: candidate }) => candidate === name);
   if (!tool) throw new Error("CONNECT_TOOL_DENIED");
   const validator = new AjvJsonSchemaValidator().getValidator(tool.inputSchema);
-  if (!validator(args).valid) throw new Error("CONNECT_INVALID_ARGUMENTS");
-  return client.callTool({ name, arguments: args }, undefined, { signal, timeout: 25_000 });
+  return (args: ConnectArgs) => {
+    if (!validator(args).valid) throw new Error("CONNECT_INVALID_ARGUMENTS");
+    return client.callTool({ name, arguments: args }, undefined, { signal, timeout: 25_000 });
+  };
+}
+
+export async function callDiscoveredTool(client: Client, name: string, args: ConnectArgs, signal: AbortSignal) {
+  const call = await prepareTool(client, name, signal);
+  return call(args);
 }
 
 export const remoteMcpProvider: ConnectProvider = {

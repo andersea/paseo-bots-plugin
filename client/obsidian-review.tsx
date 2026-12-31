@@ -9,17 +9,10 @@ import { ActionBar, Button, FieldGroup, ReadField, ModalLoading, ModalText, Stat
 
 type Props = PluginTimelineItemProps<z.output<typeof obsidianReviewCard>>;
 
-const operations = {
-  create: "obsidianCreate", append: "obsidianAppend", replace: "obsidianReplace",
-} as const;
+const operations = { create: "obsidianCreate", append: "obsidianAppend", replace: "obsidianReplace" } as const;
 const results = {
   done: "obsidianWritten", cancelled: "obsidianCancelled", conflict: "obsidianConflict",
   connection_changed: "obsidianConnectionChanged", unknown: "obsidianUnknown", observed: "obsidianObserved", failed: "obsidianFailed",
-} as const;
-
-const composioResults = {
-  done: "composioDone", cancelled: "obsidianCancelled", connection_changed: "composioChanged",
-  unknown: "composioUnknown", failed: "composioUnknown", conflict: "composioUnknown", observed: "composioUnknown",
 } as const;
 
 export function ObsidianReview(props: Props) {
@@ -47,7 +40,7 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
     refetchInterval: (request) => request.state.data?.state === "pending" ? 4_000 : false,
   });
   const items = [first, ...more];
-  const index = query.data?.index ?? 0;
+  const { state, index = 0, results: summary } = query.data ?? {};
   const change = items[index] ?? first;
   const update = useMutation({
     mutationFn: (action: "confirm" | "cancel") => invoke({ action, id, agentId, index }),
@@ -56,8 +49,11 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
       void client.invalidateQueries({ queryKey: key });
     },
   });
-  const state = query.data?.state;
-  const composio = change.operation === "composio";
+  const icon = change.operation === "composio" ? "composio" : "obsidian";
+  const resultLabel = (item: typeof first, value: keyof typeof results) => {
+    if (item.operation !== "composio" || value === "cancelled") return results[value];
+    return value === "done" ? "composioDone" : value === "connection_changed" ? "composioChanged" : "composioUnknown";
+  };
   const describe = (item: typeof first) => {
     if (item.operation !== "composio") return { title: item.path };
     try {
@@ -70,19 +66,17 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
     return { title: item.tool };
   };
   const current = describe(change);
-  const summary = query.data?.results;
   const complete = summary?.length === items.length;
-  const multiple = items.length > 1;
-  const title = complete ? t("reviewComplete") : current.args ? current.title : t(composio ? "composioReviewTitle" : "obsidianReviewTitle");
-  return <ConnectionNotice theme={theme} icon={composio ? "composio" : "obsidian"} title={title}
-    actions={multiple && !complete && <ModalText theme={theme} muted>{(index + 1) + " / " + items.length}</ModalText>}
-    testID={composio ? "composio-write-review" : "obsidian-write-review"}>
+  const title = complete ? t("reviewComplete") : current.args ? current.title : t(icon === "composio" ? "composioReviewTitle" : "obsidianReviewTitle");
+  return <ConnectionNotice theme={theme} icon={icon} title={title} testID={icon + "-write-review"}
+    actions={more.length > 0 && !complete && <ModalText theme={theme} muted>{(index + 1) + " / " + items.length}</ModalText>}>
     {complete ? <View style={{ gap: 12 }}>{items.map((item, i) => {
       const value = summary[i];
+      if (value === "pending") return null;
       const { title, args } = describe(item);
       const target = args?.recipient_email ?? args?.channel ?? args?.summary;
       const label = value === "cancelled" ? "reviewTaskSkipped" : value === "done" ? "reviewItemConfirmed"
-        : (item.operation === "composio" ? composioResults : results)[value as keyof typeof results];
+        : resultLabel(item, value);
       return <View key={i} style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
         <View style={{ flexShrink: 1 }}><ModalText theme={theme} wrap>{title}{typeof target === "string" ? " · " + target : ""}</ModalText></View>
         <View style={{ maxWidth: "50%" }}><ModalText theme={theme} muted wrap>{t(label)}</ModalText></View>
@@ -107,10 +101,10 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
       </>}
       {query.isPending ? <ModalLoading theme={theme} label={t("loading")} />
         : query.isError || !state ? <Status theme={theme} text={t("connectUnavailable")} />
-        : state !== "pending" && <ModalText theme={theme} wrap>{t((composio ? composioResults : results)[state])}</ModalText>}
+        : state !== "pending" && <ModalText theme={theme} wrap>{t(resultLabel(change, state))}</ModalText>}
       {update.isError && <Status theme={theme} text={t("connectUnavailable")} />}
       {state === "pending" && <ActionBar>
-        <Button theme={theme} quiet label={t(multiple ? "reviewSkipItem" : "cancel")} disabled={update.isPending} onPress={() => update.mutate("cancel")} />
+        <Button theme={theme} quiet label={t(more.length ? "reviewSkipItem" : "cancel")} disabled={update.isPending} onPress={() => update.mutate("cancel")} />
         <Button theme={theme} primary busy={update.isPending} label={t(current.confirm ?? "obsidianConfirm")} onPress={() => update.mutate("confirm")} />
       </ActionBar>}
     </View>}

@@ -21,7 +21,7 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "composio-connect-"));
   const lifetime = new AbortController();
   t.after(async () => { lifetime.abort(); await rm(root, { recursive: true, force: true }); });
-  const controls = { linked: false, expired: false, appsDown: false, expiresIn, mcpUrl: mcp, calls: [], requests: [] };
+  const controls = { linked: false, expired: false, appsDown: false, expiresIn, mcpUrl: mcp, calls: [], requests: [], listings: 0 };
   let challenge;
   let pending;
   const provider = createComposioProvider(async (url, options) => {
@@ -54,6 +54,7 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
           .map(name => ({ name, inputSchema: { type: "object" } })) },
         "tools/call": { isError: controls.error, content: [{ type: "text", text: "demo-user" }] },
       }[req.method];
+      if (req.method === "tools/list") controls.listings++;
       if (req.method === "tools/call") {
         if (req.params.name === execute) {
           if (controls.executeStatus) return Response.json({}, { status: controls.executeStatus });
@@ -331,7 +332,9 @@ test("Composio discovers connected tools and requires one owner confirmation per
   assert.deepEqual(controls.session.tags.require_approval, ["createHint", "updateHint", "destructiveHint"]);
   const write = "SLACK_POST_MESSAGE";
   const batch = { ...action(write), tools: [write, "SLACK_CREATE_CHANNEL", "SLACK_ADD_REACTION"].map(tool => action(tool).tools[0]) };
+  const listings = controls.listings;
   assert.match((await call("a", write, batch)).text, /awaiting confirmation/);
+  assert.equal(controls.listings - listings, 1);
   await api.publish(paseo, "a");
   const multi = cards.at(-1).data;
   assert.equal(multi.more.length, 2);

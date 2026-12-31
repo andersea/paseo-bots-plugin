@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { connectApp, currentConnectApp, connectApps, connectCard, connectCardKind, connectReference, connectRpc } from "../shared/connect.ts";
-import { obsidianReviewCard, obsidianReviewKind, obsidianReviewRpc, obsidianWrite } from "../shared/obsidian.ts";
+import { obsidianReviewRpc, obsidianWrite } from "../shared/obsidian.ts";
 import { ObsidianConnectionError, readObsidian, writeObsidian } from "./connect-obsidian.ts";
 import { ComposioReviewRequired } from "./connect-composio.ts";
 import { ConnectError } from "./connect-provider.ts";
@@ -39,7 +39,7 @@ const canRetry = new Set(["CONNECT_INVALID_ARGUMENTS", "CONNECT_TOOL_DENIED", "C
 export function registerConnectAgent(server: PluginServerContext, root: Promise<string>, service: Promise<ReturnType<typeof createConnect>>,
   ownsChat: (agent: Agent, paseo: Paseo) => Promise<{ botId: string; reviewAgentId?: string | null } | undefined>, meetings?: ReturnType<typeof registerMeetingAgent>) {
   const queue = createKeyedSerialQueue<string>();
-  const obsidianReviews = createObsidianReviews(root);
+  const reviews = createObsidianReviews(root);
   const pending = new Map<string, TimelineItem[]>();
   function publishAfterTurn(agentId: string, item: TimelineItem) {
     const items = pending.get(agentId);
@@ -129,7 +129,7 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
       const owner = await validChat(paseo, agentId);
       if (!owner) return {};
       const connect = await service;
-      const state = await obsidianReviews.resolve(id, agentId, action, async (revision, change) => {
+      return await reviews.resolve(id, agentId, owner.botId, action, index, async (revision, change) => {
         try {
           if (change.operation === "composio") {
             await connect.read("composio", change.tool, JSON.parse(change.args), revision, true);
@@ -145,13 +145,11 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
             return matches ? "observed" : "unknown";
           });
         } catch (error) {
-          if (change.operation === "composio") {
-            return error instanceof Error && error.message === "CONNECT_UNAVAILABLE" ? "connection_changed" : "unknown";
-          }
-          return error instanceof Error && error.message === "OBSIDIAN_CONNECTION_CHANGED" ? "connection_changed" : "failed";
+          const composio = change.operation === "composio";
+          if (error instanceof Error && error.message === (composio ? "CONNECT_UNAVAILABLE" : "OBSIDIAN_CONNECTION_CHANGED")) return "connection_changed";
+          return composio ? "unknown" : "failed";
         }
-      }, owner.botId, index);
-      return state ?? {};
+      }) ?? {};
     } catch {
       return {};
     }
@@ -215,26 +213,19 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
               const current = await connect.useObsidian(state.revision, (credential, signal) => readObsidian(credential, change.path, signal, change.vault));
               if (current.version !== change.version) return { isError: true, text: "Read the current Obsidian note and prepare the change again." };
             }
-            const id = randomUUID();
-            await obsidianReviews.stage(id, agent.id, state.revision, change);
-            publishAfterTurn(agent.id, { type: "plugin", kind: obsidianReviewKind, id, version: 1, data: obsidianReviewCard.parse({ id, change }) });
+            publishAfterTurn(agent.id, await reviews.stage(agent.id, state.revision, [change]));
             return { text: "The Obsidian change is awaiting confirmation. Tell the user to review the card. No write has been performed." };
           }
           const result = JSON.stringify(await connect.read(app, request.tool, request.args, state.revision));
           return { text: result.length <= 120_000 ? result : result.slice(0, 120_000) + "\n[Result truncated]" };
         } catch (error) {
           if (error instanceof ComposioReviewRequired && "tool" in request) {
-            const id = randomUUID();
             const target = owner.reviewAgentId;
-            const [change, ...more] = error.pending.map(args => ({
-              operation: "composio" as const, botId: owner.botId, account: state.account,
-              tool: request.tool, args: JSON.stringify(args, null, 2),
-            }));
-            if (JSON.stringify(error.pending).length > 24_000) return { isError: true, text: "Split the Composio review into smaller requests." };
             if (!target || (await validChat(paseo, target))?.botId !== owner.botId) throw new Error("CONNECT_UNAVAILABLE");
-            const data = obsidianReviewCard.parse({ id, change, ...(more.length && { more }) });
-            await obsidianReviews.stage(id, target, state.revision, data.change, data.more);
-            const item = { type: "plugin", kind: obsidianReviewKind, id, version: 1, data } as const;
+            if (JSON.stringify(error.pending).length > 24_000) return { isError: true, text: "Split the Composio review into smaller requests." };
+            const item = await reviews.stage(target, state.revision, error.pending.map(args => ({
+              operation: "composio", botId: owner.botId, account: state.account, tool: request.tool, args: JSON.stringify(args, null, 2),
+            })));
             if (target === agent.id) publishAfterTurn(target, item);
             else await paseo.agents.ref(target).timeline.append(item);
             return { text: "Composio actions awaiting confirmation. End the turn for user review. " +
