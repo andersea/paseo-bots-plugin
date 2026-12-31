@@ -24,7 +24,7 @@ Add an entry to [the app registry](../shared/connect.ts). A standard OAuth MCP a
 
 Set the official MCP endpoint, permitted OAuth origins, and the minimum authorization scopes. Use the exact upstream tool names. Add the product icon to [the icon catalog](../shared/connect-icons.ts) and the English and Simplified Chinese descriptions to [the translations](../client/strings.ts). The registry supplies the app to settings, chat cards, and the server dispatcher.
 
-The [remote MCP provider](../server/connect-mcp.ts) uses Streamable HTTP and discovers the upstream input schemas. When a registry entry declares `readTools`, the [connection service](../server/connect.ts) filters discovery and dispatch through that list. Composio filters direct tools against its server-side read allowlist at discovery and dispatch. The remote provider validates arguments against the current tool schema and preserves source links in results.
+The [remote MCP provider](../server/connect-mcp.ts) uses Streamable HTTP and discovers the upstream input schemas. When a registry entry declares `readTools`, the [connection service](../server/connect.ts) filters discovery and dispatch through that list. Composio scopes native MCP search to connected toolkits without preloading their actions. It requests [one-time approval](agent-guide.md) through MCP elicitation for create, update and destructive actions. The remote provider validates arguments against the current tool schema and preserves source links in results.
 
 ## Implement a provider when the protocol differs
 

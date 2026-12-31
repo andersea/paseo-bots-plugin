@@ -247,7 +247,7 @@ function present(theme: Theme, ui: ConnectUI, app: ConnectApp, state: ConnectSta
           secondary: t("connectProviderMessage", { message: state.providerMessage }) }) };
       return { title: t("connectConnectedTitle", labels),
         detail: t(ui.resumed ? "connectResumed" : "connectReadyHint", labels),
-        secondary: state.vaults?.join(language === "zh" ? "、" : ", ") ?? state.account, controls: !ui.resumed && button(t(app === "obsidian" ? "connectRequestContinue" : "connectContinue"),
+        secondary: state.vaults?.join(language === "zh" ? "、" : ", ") ?? state.account, controls: !ui.resumed && button(t(app === "obsidian" || card.app === "composio" ? "connectRequestContinue" : "connectContinue"),
           () => act({ action: "continue", card, revision: state.revision, locale: language })) };
     }
     case "reauthorize": return app === "feishu-docs" ? {

@@ -16,14 +16,17 @@ export const obsidianWrite = z.discriminatedUnion("operation", [
 export type ObsidianWrite = z.infer<typeof obsidianWrite>;
 
 export const obsidianReviewKind = "bot-obsidian-review";
-export const obsidianReviewCard = z.object({ id: z.uuid(), change: obsidianWrite });
+export const reviewChange = z.union([obsidianWrite, z.strictObject({
+  operation: z.literal("composio"), botId: z.string(), account: z.string(), tool: z.string(), args: z.string().max(24_000),
+})]);
+export const obsidianReviewCard = z.object({ id: z.uuid(), change: reviewChange, more: z.array(reviewChange).max(49).optional() });
 export const obsidianReviewState = z.enum(["pending", "done", "cancelled", "conflict", "unknown", "observed", "connection_changed", "failed"]);
 export type ObsidianReviewState = z.infer<typeof obsidianReviewState>;
 
 export const obsidianReviewRpc = defineRpc({
   name: "obsidian-review",
-  input: z.object({ action: z.enum(["status", "confirm", "cancel"]), id: z.uuid(), agentId: z.string().min(1) }),
-  output: z.object({ state: obsidianReviewState.optional() }),
+  input: z.object({ action: z.enum(["status", "confirm", "cancel"]), id: z.uuid(), agentId: z.string().min(1), index: z.int().nonnegative().optional() }),
+  output: z.object({ state: obsidianReviewState.optional(), index: z.int().optional(), results: z.array(obsidianReviewState).optional() }),
 });
 
 export const obsidianConnectionIssue = z.enum(["missing", "disabled", "timeout", "changed", "failed"]);

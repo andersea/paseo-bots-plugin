@@ -38,7 +38,7 @@ export type AuthorizationContext = ProviderContext & {
 export type ConnectProvider = {
   inspect(app: ConnectDefinition, context: ProviderContext): Promise<"ready" | "install_required" | "platform_unsupported">;
   tools(app: ConnectDefinition, credential: ConnectCredential, context: ProviderContext): Promise<DiscoveredTool[]>;
-  read(app: ConnectDefinition, credential: ConnectCredential, name: string, args: ConnectArgs, context: ProviderContext): Promise<unknown>;
+  read(app: ConnectDefinition, credential: ConnectCredential, name: string, args: ConnectArgs, context: ProviderContext, confirmed?: boolean): Promise<unknown>;
   details?(credential: ConnectCredential, context: ProviderContext): Promise<{ apps: ConnectedApp[]; manageUrl: string }>;
   refresh?(app: ConnectDefinition, credential: ConnectCredential, context: ProviderContext): Promise<ConnectCredential>;
   dispose?(credential: ConnectCredential, context: ProviderContext): Promise<void>;

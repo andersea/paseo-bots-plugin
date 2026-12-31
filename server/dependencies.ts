@@ -4,6 +4,7 @@ export { createHostClient, createHostChannelTransport } from "@getpaseo/client/n
 export { Agent, ProxyAgent, fetch } from "undici";
 export { ImapFlow } from "imapflow";
 export { default as nodemailer } from "nodemailer";
+export { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 export { Client } from "@modelcontextprotocol/sdk/client/index.js";
 export { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 export { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";

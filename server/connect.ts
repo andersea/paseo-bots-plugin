@@ -281,10 +281,10 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       return access(id, async ({ credential }, context) =>
         (await provider.tools(app, credential, context)).filter(({ name }) => allowed(id, name)));
     },
-    read(id: ConnectApp, name: string, args: ConnectArgs) {
+    read(id: ConnectApp, name: string, args: ConnectArgs, revision?: string, confirmed = false) {
       const { app, provider } = resolve(id);
       if (!allowed(id, name)) return Promise.reject(new Error("CONNECT_TOOL_DENIED"));
-      return access(id, ({ credential }, context) => provider.read(app, credential, name, args, context));
+      return access(id, ({ credential }, context) => provider.read(app, credential, name, args, context, confirmed), revision);
     },
   };
 }

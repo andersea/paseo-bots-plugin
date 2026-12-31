@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { type Client, ElicitRequestSchema, StreamableHTTPError } from "#server-dependencies";
 import { z } from "zod";
-import { callDiscoveredTool, discover, withConnectMcp } from "./connect-mcp.ts";
+import { discover, prepareTool, withConnectMcp } from "./connect-mcp.ts";
+import { createSerialQueue } from "./serial-queue.ts";
 import { connectFetch } from "./connect-oauth.ts";
-import { ConnectError, composioCredential, type ConnectCredential, type ConnectProvider } from "./connect-provider.ts";
+import { ConnectError, composioCredential, type ConnectArgs, type ConnectCredential, type ConnectProvider } from "./connect-provider.ts";
 import type { ConnectedApp } from "../shared/connect.ts";
 
 const api = "https://backend.composio.dev/api/v3.1";
@@ -15,19 +17,34 @@ const mcpOrigins = new Set(["https://app.composio.dev", "https://backend.composi
 const nonEmpty = z.string().min(1);
 const slug = z.string().max(100).regex(/^[a-z0-9_-]+$/i);
 type Credential = z.infer<typeof composioCredential>;
+type Identity = Pick<Credential, "userId" | "userKey" | "orgId" | "projectId">;
 
-const readTools = [
-  "GITHUB_GET_THE_AUTHENTICATED_USER", "GITHUB_LIST_ORGANIZATIONS_FOR_THE_AUTHENTICATED_USER",
-  "GITHUB_LIST_ORGANIZATIONS_FOR_A_USER", "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
-  "GITHUB_LIST_REPOSITORIES_FOR_A_USER", "GITHUB_LIST_PUBLIC_REPOSITORIES", "GITHUB_GET_A_REPOSITORY", "GITHUB_SEARCH_REPOSITORIES",
-  "GITHUB_LIST_REPOSITORY_ISSUES", "NOTION_SEARCH_NOTION_PAGE", "NOTION_GET_PAGE_MARKDOWN",
-  "NOTION_RETRIEVE_PAGE", "NOTION_FETCH_DATA", "NOTION_FETCH_COMMENTS",
-  "GOOGLEDRIVE_LIST_FILES", "GOOGLEDOCS_GET_DOCUMENT_BY_ID", "GOOGLESHEETS_BATCH_GET",
-  "GMAIL_FETCH_EMAILS", "GOOGLECALENDAR_EVENTS_LIST",
-];
-const allowed = new Set(readTools);
+const execute = "COMPOSIO_MULTI_EXECUTE_TOOL";
+const metaTools = new Set(["COMPOSIO_SEARCH_TOOLS", "COMPOSIO_GET_TOOL_SCHEMAS", execute]);
+const writeHints = ["createHint", "updateHint", "destructiveHint"];
+const actionHints = ["readOnlyHint", ...writeHints];
+const batch = z.array(z.strictObject({ tool_slug: slug, arguments: z.record(z.string(), z.unknown()) })).min(1).max(50);
 
-function scope(credential: Pick<Credential, "userKey" | "orgId" | "projectId">) {
+const status = z.object({ successful: z.literal(true).optional(), error: z.unknown().refine(error => !error).optional() });
+const execution = status.extend({ data: z.object({
+  results: z.tuple([status.extend({ response: status.optional() })]),
+}) });
+
+function executionSucceeded({ structuredContent, content }: Awaited<ReturnType<Client["callTool"]>>) {
+  if (!structuredContent && Array.isArray(content)) {
+    const text = content.find(item => item.type === "text")?.text;
+    try { structuredContent = JSON.parse(text); } catch { return false; }
+  }
+  const item = execution.safeParse(structuredContent).data?.data.results[0];
+  return !!(item?.response?.successful || item?.successful);
+}
+
+export class ComposioReviewRequired extends Error {
+  readonly pending: ConnectArgs[] = [];
+  readonly results: unknown[] = [];
+}
+
+function scope(credential: Identity) {
   return { "x-user-api-key": credential.userKey, "x-org-id": credential.orgId, "x-project-id": credential.projectId };
 }
 
@@ -36,13 +53,13 @@ function composio(raw: ConnectCredential): Credential {
   return raw;
 }
 
-function mcpEndpoint(value: string, expectedSession?: string) {
+function mcpEndpoint(value: string, expectedSession: string) {
   const url = new URL(value);
   const session = /^\/tool_router\/(?:v[0-9]+(?:\.[0-9]+)?\/)?(trs_[A-Za-z0-9_-]+)\/mcp\/?$/.exec(url.pathname)?.[1];
   const reason = !mcpOrigins.has(url.origin) ? "unrecognized MCP origin"
     : url.username || url.password || url.search || url.hash ? "unexpected MCP URL components"
     : !session ? "unrecognized MCP route"
-    : expectedSession !== undefined && session !== expectedSession ? "MCP URL does not match the created session"
+    : session !== expectedSession ? "MCP URL does not match the created session"
     : undefined;
   if (reason) {
     console.warn("[Composio] /tool_router/session: " + reason);
@@ -96,6 +113,59 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
     return { slug: name, name: metadata?.name ?? label };
   }
 
+  async function connected(credential: Identity, signal: AbortSignal) {
+    const headers = scope(credential);
+    const { toolkits } = await request("/org/consumer/connected_toolkits?" + new URLSearchParams({ user_id: credential.userId }),
+      z.object({ toolkits: z.array(slug.toLowerCase()), project_nano_id: z.literal(credential.projectId).optional(),
+        user_id: z.literal(credential.userId).optional() }), { signal, headers }).catch(async (error: unknown) => {
+      if (!(error instanceof ConnectError) || error.state !== "reauthorize") throw error;
+      // An app-list permission error can coexist with a valid MCP credential.
+      await request("/auth/session/info", z.object({}), { signal, headers });
+      throw new ConnectError("failed");
+    });
+    return { headers, toolkits: [...new Set(toolkits)].sort() };
+  }
+
+  const updateSession = createSerialQueue();
+  let current: { connection: string; apps: string; url: string } | undefined;
+
+  async function router(credential: Identity & { mcpUrl?: string }, signal: AbortSignal) {
+    const { toolkits, headers } = await connected(credential, signal);
+    const { mcpUrl: connection } = credential;
+    if (connection && !toolkits.length) return;
+    const apps = toolkits.join(",");
+    const url = await updateSession(async () => {
+      if (connection && current?.connection === connection && current.apps === apps) return current.url;
+      const session = await request("/tool_router/session", z.object({
+        session_id: nonEmpty, mcp: z.object({ url: z.url() }),
+        config: z.object({ tags: z.object({
+          enable: z.array(z.string()).optional(), enabled: z.array(z.string()).optional(), require_approval: z.array(z.string()),
+        }) }),
+      }), {
+        signal, method: "POST", headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({
+          user_id: credential.userId,
+          instant: false,
+          ...(toolkits.length && { toolkits }),
+          tags: { enable: actionHints, require_approval: writeHints },
+          manage_connections: { enable: false, enable_connection_removal: false },
+          workbench: { enable: false, enable_proxy_execution: false },
+          proxy_execute: { enable: false },
+          search: { enable: true },
+          execute: { enable_multi_execute: true },
+        }),
+      });
+      const tags = session.config.tags;
+      const enabled = tags.enabled ?? tags.enable;
+      if (!enabled?.length || enabled.some(tag => !actionHints.includes(tag)) ||
+          !writeHints.every(tag => tags.require_approval.includes(tag))) throw new ConnectError("failed");
+      const url = mcpEndpoint(session.mcp.url, session.session_id);
+      current = { connection: connection ?? url, apps, url };
+      return url;
+    });
+    return { url, headers, toolkits };
+  }
+
   return {
     async inspect() { return "ready"; },
     async authorize(_app, { signal, onUrl, commit }) {
@@ -139,60 +209,67 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
       const consumer = await request("/org/consumer/project/resolve", z.object({
         org_id: slug.optional(), project_nano_id: nonEmpty, consumer_user_id: nonEmpty,
       }), { signal, method: "POST", headers: { ...user, "x-org-id": org.id } });
-      const identity = { userKey, orgId: consumer.org_id ?? org.id, projectId: consumer.project_nano_id };
-      const session = await request("/tool_router/session", z.object({ session_id: nonEmpty, mcp: z.object({ url: z.url() }) }), {
-        signal, method: "POST", headers: { ...scope(identity), "content-type": "application/json" },
-        body: JSON.stringify({
-          user_id: consumer.consumer_user_id,
-          instant: false,
-          tags: ["readOnlyHint"],
-          preload: { tools: readTools },
-          manage_connections: { enable: false, enable_connection_removal: false },
-          workbench: { enable: false, enable_proxy_execution: false },
-          proxy_execute: { enable: false },
-          search: { enable: false },
-          execute: { enable_multi_execute: false },
-        }),
-      });
-      const mcpUrl = mcpEndpoint(session.mcp.url, session.session_id);
-      await commit({ kind: "composio", account: org_member.email, ...identity, userId: consumer.consumer_user_id,
-        dashboardSpace: org.slug ?? org.id, mcpUrl }).catch((error: unknown) => {
+      const identity = { userKey, orgId: consumer.org_id ?? org.id, projectId: consumer.project_nano_id, userId: consumer.consumer_user_id };
+      const mcp = await router(identity, signal);
+      if (!mcp) throw new ConnectError("failed");
+      await commit({ kind: "composio", account: org_member.email, ...identity,
+        dashboardSpace: org.slug ?? org.id, mcpUrl: mcp.url }).catch((error: unknown) => {
         if (!signal.aborted) console.warn("[Composio] Could not save the host connection");
         throw error;
       });
     },
     async details(raw, { signal }) {
       const credential = composio(raw);
-      const headers = scope(credential);
-      const page = await request("/org/consumer/connected_toolkits?" + new URLSearchParams({ user_id: credential.userId }),
-        z.object({ toolkits: z.array(slug), project_nano_id: nonEmpty.optional(), user_id: nonEmpty.optional() }), { signal, headers }).catch(async (error: unknown) => {
-        if (!(error instanceof ConnectError) || error.state !== "reauthorize") throw error;
-        // An app-list permission error can coexist with a valid MCP credential.
-        await request("/auth/session/info", z.object({}), { signal, headers });
-        throw new ConnectError("failed");
-      });
-      if ((page.project_nano_id !== undefined && page.project_nano_id !== credential.projectId) ||
-          (page.user_id !== undefined && page.user_id !== credential.userId)) throw new ConnectError("failed");
-      const names = [...new Set(page.toolkits.map((name) => name.toLowerCase()))];
+      const { toolkits: names } = await connected(credential, signal);
       const apps: ConnectedApp[] = [];
       for (let i = 0; i < names.length; i += 8) {
         apps.push(...await Promise.all(names.slice(i, i + 8).map((name) => toolkit(name, credential, signal))));
       }
       return { apps: apps.sort((a, b) => a.name.localeCompare(b.name)), manageUrl: composioManageUrl(credential.dashboardSpace) };
     },
-    tools(_app, raw, { signal }) {
-      const credential = composio(raw);
-      return withConnectMcp(mcpEndpoint(credential.mcpUrl), scope(credential), signal, async (client) =>
-        (await discover(client, signal)).filter(({ name }) => allowed.has(name)), fetcher);
+    async tools(_app, raw, { signal }) {
+      const mcp = await router(composio(raw), signal);
+      if (!mcp) return [];
+      return withConnectMcp(mcp.url, mcp.headers, signal, async (client) =>
+        (await discover(client, signal)).filter(({ name }) => metaTools.has(name)), fetcher);
     },
-    async read(_app, raw, name, args, { signal }) {
-      if (!allowed.has(name)) throw new Error("CONNECT_TOOL_DENIED");
-      const credential = composio(raw);
-      return withConnectMcp(mcpEndpoint(credential.mcpUrl), scope(credential), signal, async (client) => {
-        const result = await callDiscoveredTool(client, name, args, signal);
-        if (result.isError) throw new ConnectError("failed");
-        return { content: result.content, structuredContent: result.structuredContent };
-      }, fetcher);
+    async read(_app, raw, name, args, { signal }, confirmed) {
+      const mcp = await router(composio(raw), signal);
+      if (!mcp || !metaTools.has(name)) throw new Error("CONNECT_TOOL_DENIED");
+      const tools = name === execute ? batch.safeParse(args.tools).data : undefined;
+      if (name === execute && (!tools || args.sync_response_to_workbench !== false || "input_responses" in args ||
+          (confirmed && tools.length !== 1))) throw new Error("CONNECT_INVALID_ARGUMENTS");
+      if (tools?.some(({ tool_slug }) => /^COMPOSIO_/i.test(tool_slug) ||
+          !mcp.toolkits.some(app => tool_slug.toLowerCase().startsWith(app + "_")))) throw new Error("CONNECT_TOOL_DENIED");
+      return withConnectMcp(mcp.url, mcp.headers, signal, async client => {
+        const prepared = prepareTool(client, name, signal);
+        const review = new ComposioReviewRequired("COMPOSIO_REVIEW_REQUIRED");
+        const { results, pending } = review;
+        let requested = false;
+        if (tools) client.setRequestHandler(ElicitRequestSchema, ({ params }) => {
+          if (params.mode === "url" || !params.requestedSchema.properties.decision || requested) return { action: "decline" };
+          requested = true;
+          return confirmed ? { action: "accept", content: { decision: "approve" } } : { action: "decline" };
+        });
+        for (const tool of tools ?? [undefined]) {
+          const input = tool ? { ...args, tools: [tool] } : args;
+          requested = false;
+          try {
+            const call = await prepared;
+            const result = await call(input);
+            if (requested && !confirmed) pending.push(input);
+            else if (result.isError || (confirmed && !executionSucceeded(result))) throw new ConnectError("failed");
+            else results.push({ content: result.content, structuredContent: result.structuredContent });
+          } catch (error) {
+            signal.throwIfAborted();
+            if (!tool || tools?.length === 1 || error instanceof StreamableHTTPError ||
+                (error instanceof ConnectError && error.state !== "failed")) throw error;
+            results.push({ tool: tool.tool_slug, error: "Execution failed or result unknown. Check before retrying." });
+          }
+        }
+        if (pending.length) throw review;
+        return results.length === 1 ? results[0] : results;
+      }, fetcher, name === execute);
     },
   };
 }

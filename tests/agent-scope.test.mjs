@@ -342,6 +342,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(card.app, "composio");
     assert.equal((await connectRpc({ action: "status", app: "notion" }, { paseo })).state.kind, "connect");
     assert.equal((await connectRpc({ action: "list" }, { paseo })).states.notion, undefined);
+    await tool.execute({ action: "discover", app: "composio", task: "Send the draft." }, context);
+    await turnAfter({ agent, turnId: "composio-turn", outcome: { kind: "completed" } }, { paseo });
+    const writeCard = reportEntries.findLast(({ item }) => item.kind === "bot-connect-app").item.data;
     const historicalCardPath = join(directory, "chats", card.id + ".json");
     const historicalCard = JSON.parse(await readFile(historicalCardPath, "utf8"));
     await writeFile(historicalCardPath, JSON.stringify({ ...historicalCard, app: "notion" }));
@@ -360,6 +363,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.match(sentConnectQueries[0].text, /^Continue this read-only request/);
     assert.match(sentConnectQueries[0].text, /Summarize the sample project plan in Notion\.$/);
     assert.equal(sentConnectQueries[0].options.messageId, card.id);
+    assert.equal((await connectRpc({ ...input, card: { ...writeCard, agentId: agent.id } }, { paseo })).resumed, true);
+    assert.match(sentConnectQueries.at(-1).text, /Composio.*confirmation[\s\S]*Send the draft\.$/);
     await connectRpc({ action: "disconnect", app: "composio" }, { paseo });
     assert.equal((await connectRpc({ action: "status", app: "composio" }, { paseo })).state.kind, "connect");
     assert.match(await readFile(join(directory, "notion.json"), "utf8"), /Example team/);
