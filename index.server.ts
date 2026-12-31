@@ -280,6 +280,17 @@ export default function contribute(server: PluginServerContext) {
     return !bot.mcpMainUnverified || isVerifiedSecondaryChat(bot, agent) || (await (await ready).readMcp(bot.id)).revision === 0;
   }
 
+  async function verifyScheduleAgent(agent: AgentIdentity, scheduleId: string, runId: string) {
+    const workspaceId = agent.workspaceId;
+    if (!workspaceId) return false;
+    return withLocalDaemon(async (client) => {
+      const { schedule, error } = await client.scheduleInspect({ id: scheduleId });
+      if (error || schedule?.id !== scheduleId || schedule.target.type !== "new-agent" || schedule.target.config.cwd !== agent.cwd) return false;
+      // Paseo can assign the Agent ID after the first open.
+      return matchesMcpScheduleRun(schedule.runs.find(run => run.id === runId), agent.id, workspaceId);
+    }).catch(() => false);
+  }
+
   async function mcpOwner(agent: AgentIdentity, launchReason?: string) {
     if (agent.metadata?.[unverifiedHubLaunch] === true ||
         agent.metadata?.[EXTRACTOR_METADATA_KEY] !== undefined) return;
@@ -306,14 +317,7 @@ export default function contribute(server: PluginServerContext) {
         knownRun.botId === owners[0].id && knownRun.workspaceId === workspaceId;
       if (!admitted) {
         if (!launchReason) return;
-        const valid = await withLocalDaemon(async (client) => {
-          const response = await client.scheduleInspect({ id: scheduleId });
-          const schedule = response.schedule;
-          if (response.error || schedule?.target.type !== "new-agent" || schedule.target.config.cwd !== agent.cwd) return false;
-          const run = schedule.runs.find(({ id }) => id === runId);
-          // Paseo 0.19.1 assigns the schedule's Agent ID only after its first open.
-          return matchesMcpScheduleRun(run, agent.id, workspaceId);
-        }).catch(() => false);
+        const valid = await verifyScheduleAgent(agent, scheduleId, runId);
         if (!valid || [...mcpScheduleAgents].some(([id, run]) => id !== agent.id && run.runId === runId && run.scheduleId === scheduleId)) return;
         mcpScheduleAgents.set(agent.id, { botId: owners[0].id, scheduleId, runId, workspaceId });
       }
@@ -2454,8 +2458,8 @@ export default function contribute(server: PluginServerContext) {
           return { guidance: "Use mail_send with recipients and a draft. Sending requires the user to review it." };
         }
         if (change.action === "prepare_mail_event") {
-          const owner = await mailCaller(identity, bot.id);
-          if (!owner?.writable || identity.id !== bot.agentId) throw new Error("MAIL_DRAFT_NOT_FOUND");
+          const owner = await resolveMailboxContext(identity);
+          if (!workspaceId || owner.kind !== "main" || owner.bot.id !== bot.id) throw new Error("MAIL_DRAFT_NOT_FOUND");
           const { action: _action, ...draft } = change;
           const saved = bot.agentConfig;
           const agent = saved ? ("profileId" in saved ? saved : saved.model ? {
@@ -2563,15 +2567,66 @@ export default function contribute(server: PluginServerContext) {
         ...(admission && { [mcpChatAdmission]: admission }) },
     };
   });
-  async function mailCaller(agent: AgentIdentity, expected: string) {
-    if (!agent.workspaceId || agent.archivedAt || hasDelegationMarkers(agent) || agent.parentAgentId ||
-        agent.labels?.["paseo.parent-agent-id"]) return;
-    const owner = await mcpOwner(agent);
-    if (owner?.bot.id === expected) return owner;
-  }
 
-  async function mailboxScope(agent: AgentIdentity) {
-    return (await mcpOwner(agent))?.bot.id ?? HOST_MAIL_SCOPE;
+  type MailboxContext =
+    | { kind: "host"; bot?: never }
+    | { kind: "main" | "chat" | "delegation"; bot: Assistant }
+    | { kind: "schedule"; bot: Assistant; scheduleId: string; runId: string }
+    | { kind: "event"; bot: Assistant; run: EventRun };
+
+  async function resolveMailboxContext(agent: AgentIdentity): Promise<MailboxContext> {
+    if (agent.archivedAt || agent.metadata?.[unverifiedHubLaunch] === true ||
+        agent.metadata?.[EXTRACTOR_METADATA_KEY] !== undefined) throw new Error("MAIL_PERMISSION_DENIED");
+    const store = await ready;
+    const bots = await store.list();
+    const parent = agent.parentAgentId || agent.labels?.["paseo.parent-agent-id"];
+    const event = agent.metadata?.[EVENT_RUN_KEY] !== undefined;
+    const delegated = hasDelegationMarkers(agent);
+    const tagged = agent.metadata?.[BOT_METADATA_KEY];
+    const root = join(await dataPath, "bots");
+    const marker = agent.metadata?.[scheduleRunKey];
+    const saved = marker === undefined ? undefined : runnerSchema.safeParse(marker).data;
+    if (marker !== undefined && !saved?.scheduleId) throw new Error("MAIL_PERMISSION_DENIED");
+    const active = runners.get(agent.id);
+    const cached = mcpScheduleAgents.get(agent.id);
+    const known = active ?? saved ?? cached;
+    const scheduleId = agent.labels?.["paseo.schedule-id"] ?? known?.scheduleId;
+    const runId = agent.labels?.["paseo.schedule-run"] ?? known?.runId;
+    const owners = scheduleId ? bots.filter(bot => bot.scheduleIds?.includes(scheduleId)) : [];
+    if (agent.cwd === root || known || owners.length) {
+      const [bot] = owners;
+      if (agent.cwd !== root || parent || event || delegated || !scheduleId || !runId || owners.length !== 1 ||
+          bot.archivedAt || (typeof tagged === "string" && tagged !== bot.id)) throw new Error("MAIL_PERMISSION_DENIED");
+      // Launch labels, persisted metadata and caches locate a run. Only Paseo can confirm its current Agent.
+      const conflict = [active, saved, cached].some(record => record &&
+        (record.botId !== bot.id || record.scheduleId !== scheduleId || record.runId !== runId));
+      if (conflict || (cached && cached.workspaceId !== agent.workspaceId) ||
+          !await verifyScheduleAgent(agent, scheduleId, runId)) throw new Error("MAIL_PERMISSION_DENIED");
+      return { kind: "schedule", bot, scheduleId, runId };
+    }
+
+    const bot = bots.find(item => agent.cwd === store.workspace(item.id));
+    if (!bot) {
+      const bound = bots.some(item => item.agentId === agent.id || isVerifiedSecondaryChat(item, agent));
+      if (event || delegated || bound || typeof tagged === "string") throw new Error("MAIL_PERMISSION_DENIED");
+      return { kind: "host" };
+    }
+    if (bot.archivedAt || bot.history.includes(agent.id) || scheduleId || runId ||
+        (typeof tagged === "string" && tagged !== bot.id)) throw new Error("MAIL_PERMISSION_DENIED");
+    if (event) {
+      const run = await eventRunFor(agent);
+      if (!run || run.result || run.botId !== bot.id || delegated || parent) throw new Error("MAIL_PERMISSION_DENIED");
+      return { kind: "event", bot, run };
+    }
+    if (delegated) {
+      const record = await (await delegations).identity(agent);
+      if (record?.botId !== bot.id) throw new Error("MAIL_PERMISSION_DENIED");
+      return { kind: "delegation", bot };
+    }
+    if (parent) throw new Error("MAIL_PERMISSION_DENIED");
+    if (bot.agentId === agent.id) return { kind: "main", bot };
+    if (openingBots.get(bot.id) === agent.id || isVerifiedSecondaryChat(bot, agent)) return { kind: "chat", bot };
+    throw new Error("MAIL_PERMISSION_DENIED");
   }
 
   function mailTool<Input extends z.ZodType>(
@@ -2582,7 +2637,8 @@ export default function contribute(server: PluginServerContext) {
       name, description, input,
       async execute(params, { agent, paseo }) {
         try {
-          const result = await run(await mailboxScope(agent), params, agent.id, paseo);
+          const { bot } = await resolveMailboxContext(agent);
+          const result = await run(bot?.id ?? HOST_MAIL_SCOPE, params, agent.id, paseo);
           return { text: JSON.stringify(result) };
         } catch (error) { return { isError: true, text: mailError(error) }; }
       },
@@ -2632,9 +2688,10 @@ export default function contribute(server: PluginServerContext) {
     async execute(input, { agent, paseo }) {
       try {
         if (input.action === "connect") {
+          const { kind } = await resolveMailboxContext(agent);
           const draftId = randomUUID();
           const result = { draftId, status: "awaiting_confirmation", ...(input.address && { address: input.address }) };
-          if (foregroundDelegationSource(agent) && !hasDelegationMarkers(agent) && await mcpOwner(agent)) {
+          if ((kind === "main" || kind === "chat") && foregroundDelegationSource(agent)) {
             connectAgent.publishAfterTurn(agent.id, { type: "plugin", id: draftId, kind: MAIL_CARD_KIND, version: 1,
               data: { kind: "connect", id: draftId, ...(input.address && { address: input.address }) } });
             return { text: JSON.stringify(result) };
@@ -2660,9 +2717,9 @@ export default function contribute(server: PluginServerContext) {
     input: z.strictObject({ reference: mailboxReference }),
     async execute({ reference }, { agent }) {
       try {
-        const scope = await mailboxScope(agent);
-        const run = await eventRunFor(agent);
-        const file = await (await mailOperations).attachment(scope, agent.id, reference, !!run?.mail && !run.result && run.botId === scope);
+        const context = await resolveMailboxContext(agent);
+        const file = await (await mailOperations).attachment(context.bot?.id ?? HOST_MAIL_SCOPE, agent.id, reference,
+          context.kind === "event" && !!context.run.mail);
         const data = await saveAttachment(await dataPath, agent.id, file);
         return { text: JSON.stringify(data), structuredContent: data };
       } catch (error) { return { isError: true, text: mailError(error) }; }
@@ -2699,8 +2756,9 @@ export default function contribute(server: PluginServerContext) {
     input: z.object({}).strict(),
     async execute(_, { agent }) {
       try {
-        const run = await eventRunFor(agent);
-        if (!run?.mail || run.result) throw new Error("MAIL_CONTENT_UNAVAILABLE");
+        const context = await resolveMailboxContext(agent);
+        const run = context.kind === "event" ? context.run : undefined;
+        if (!run?.mail) throw new Error("MAIL_CONTENT_UNAVAILABLE");
         await (await mailConnections).require(run.botId, run.mail.connectionId, "event", run.mail.folder);
         const snapshot = await (await eventTasks).mailSnapshot(run.botId, run.id);
         const target = await (await eventTasks).mailTarget(run.botId, run.id);
@@ -2732,18 +2790,17 @@ export default function contribute(server: PluginServerContext) {
     }),
     async execute({ actionId, connectionId, sender: requestedSender, recipients, draft, attachments }, { agent, paseo }) {
       try {
-        const owner = await mcpOwner(agent, "refresh");
-        const bot = owner?.bot;
+        const context = await resolveMailboxContext(agent);
+        const { bot } = context;
+        const run = context.kind === "event" ? context.run : undefined;
         const scopeId = bot?.id ?? HOST_MAIL_SCOPE;
         const sender = await mailSend;
-        const reviewChat = bot?.agentId;
-        const run = reviewChat ? await eventRunFor(agent) : undefined;
-        const scheduled = reviewChat ? mcpScheduleAgents.get(agent.id) : undefined;
         const scope = run?.mail
           ? { kind: "event" as const, agentId: run.id, taskId: run.taskId, mailboxId: run.mail.connectionId, folder: run.mail.folder }
-          : scheduled ? { kind: "schedule" as const, scheduleId: scheduled.scheduleId, runId: scheduled.runId, agentId: agent.id }
+          : context.kind === "schedule" ? { kind: "schedule" as const, scheduleId: context.scheduleId, runId: context.runId, agentId: agent.id }
             : { kind: "chat" as const, agentId: agent.id };
-        const reviewAgentId = reviewChat && scope.kind !== "chat" ? reviewChat : agent.id;
+        const reviewAgentId = scope.kind === "chat" ? agent.id : bot?.agentId;
+        if (!reviewAgentId) throw new Error("MAIL_PERMISSION_DENIED");
         const legacy = scope.kind === "event" ? run?.mail?.forward
           : actionId ? (await sender.legacyActions(scopeId)).find(({ id, scope: saved }) => id === actionId &&
             (scope.kind === "chat" ? saved.kind === "chat" : saved.kind === "schedule" && saved.scheduleId === scope.scheduleId)) : undefined;

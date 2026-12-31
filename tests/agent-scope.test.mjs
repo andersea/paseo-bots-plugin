@@ -1759,6 +1759,10 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const agent = { id: "verified-tab", cwd: botCwd, workspaceId, metadata: tags, background: false };
     assert.equal((await tool.execute({ change: { action: "delete", id: server.id, version: server.version } },
       { agent, paseo })).text, "MCP_READ_ONLY");
+    const tasks = resumed.tools.find(({ name }) => name === "bot_tasks");
+    const mail = await tasks.execute({ change: { action: "prepare_mail_event", prompt: "Summarize new mail", filters: [] } },
+      { agent, paseo });
+    assert.equal(mail.structuredContent?.status, "pending", mail.text);
     let reopenReason = "refresh";
     const scoped = { ...paseo, agents: { ref: () => ({
       id: agent.id,

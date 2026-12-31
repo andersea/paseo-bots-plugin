@@ -84,6 +84,14 @@ When a helper returns independent actions, validating every item as part of the 
 
 An automatic update or merge can lose details when the helper sees only a summary. Supply the complete replacement field from the same revision, instruct the helper to preserve unaffected details and reject replacements when the field was omitted. Apply this check to any summary-driven full-record write. The [#170 follow-up](https://github.com/zwmmm/paseo-bots-plugin/issues/170#issuecomment-8212632675) is covered by the automatic update and merge cases in `node --experimental-strip-types --test tests/memory-tools.test.mjs`.
 
+## Using private MCP access to identify a mailbox
+
+A Bot can adopt a chat before it qualifies for private MCP access. A scheduled Agent can open before Paseo records its ID, and later tool calls can omit launch labels. Inferring mailbox ownership from MCP admission can lose the default sender, scope message references to the host, or apply the wrong review exemption.
+
+Resolve the current chat binding and workspace independently of MCP permissions. For scheduled mail, use the launch record or persisted run metadata to locate the run. Check the unique Bot owner and verify the running Agent, workspace and target directory with the local daemon on each call. Reject unresolved Bot runs before creating a draft or reading mail.
+
+Run [mail-review.test.mjs](../tests/mail-review.test.mjs) and [agent-scope.test.mjs](../tests/agent-scope.test.mjs) to check late registration, missing labels, reassignment, chat succession and read-only private MCP access.
+
 ## Treating a stored main chat ID as a live delivery target
 
 An archived or deleted chat can remain bound until another chat takes over. Background results and launch failures can arrive before anyone opens the sidebar. Resolve the target inside the same queue as chat creation, check Bot ownership and private MCP eligibility, and use the normal creation and binding path when no eligible chat remains. Keep the run ID stable across retries and check the saved target's timeline before appending again.
