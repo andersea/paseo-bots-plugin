@@ -95,3 +95,7 @@ Run `node --experimental-strip-types --test tests/schedule-main-chat.test.mjs` t
 Clearing a model, thinking level, or mode can leave explicit `undefined` fields in a selection. Optional schema fields can retain those keys, which the host rejects when validating a JSON write. Omit unset fields at the settings boundary for both immediate and queued saves. Preserve explicit values such as `false` and `null`.
 
 For [Issue #169](https://github.com/zwmmm/paseo-bots-plugin/issues/169), run `node --experimental-strip-types --test tests/memory-tools.test.mjs` to check the host write contract. Select a custom memory extraction model and reload settings to verify the provider and model persist.
+
+## Changing a request between validation and review
+
+Use the saved app and task when resuming a connection card. Keep write confirmation in the resumed prompt and preserve read-only limits on legacy cards. Apply size limits to the same serialization used for storage. For [#179](https://github.com/zwmmm/paseo-bots-plugin/issues/179), run `node --test tests/agent-scope.test.mjs tests/connect-composio.test.mjs` to check both resume paths and an action just below the review limit.

@@ -1952,33 +1952,30 @@ test("a small upward scroll holds the transcript until the reader returns to the
   client.clear();
 });
 
-test("Composio reviews show the account, tool and arguments before confirmation", () => {
+function reviewRenderer(t, data) {
   const { ObsidianReview } = loadModule(resolve(import.meta.dirname, "../client/obsidian-review"));
   const client = new QueryClient();
-  const change = { operation: "composio", account: "demo@example.test", tool: "SLACK_POST_MESSAGE", args: '{"text":"Hello team"}' };
-  function render(state) {
-    client.setQueryData(["obsidian-review", "host", "agent", "demo"], { state });
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ObsidianReview,
-      { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo", change } } })));
-  }
-  const pending = render("pending");
-  for (const value of [change.account, change.tool, "Hello team", "obsidianConfirm", "cancel"]) assert.ok(pending.includes(value), pending);
-  assert.match(render("done"), /composioDone/);
-  assert.match(render("unknown"), /composioUnknown/);
-  client.clear();
-});
-
-test("shared review moves through the current item and summarizes each decision", () => {
-  const { ObsidianReview } = loadModule(resolve(import.meta.dirname, "../client/obsidian-review"));
-  const client = new QueryClient();
-  const change = recipient => ({ operation: "composio", account: "demo@example.test", tool: "COMPOSIO_MULTI_EXECUTE_TOOL",
-    args: JSON.stringify({ tools: [{ tool_slug: "GMAIL_SEND_EMAIL", arguments: { recipient_email: recipient } }] }) });
-  const data = { id: "batch", change: change("one@example.test"), more: [change("two@example.test")] };
-  function render(status) {
+  t.after(() => client.clear());
+  return status => {
     client.setQueryData(["obsidian-review", "host", "agent", data.id], status);
     return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ObsidianReview,
       { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data } }))).replace(/<[^>]*>/g, "");
-  }
+  };
+}
+
+test("Composio reviews show the account, tool and arguments before confirmation", t => {
+  const change = { operation: "composio", account: "demo@example.test", tool: "SLACK_POST_MESSAGE", args: '{"text":"Hello team"}' };
+  const render = reviewRenderer(t, { id: "demo", change });
+  const pending = render({ state: "pending" });
+  for (const value of [change.account, change.tool, "Hello team", "obsidianConfirm", "cancel"]) assert.ok(pending.includes(value), pending);
+  assert.match(render({ state: "done" }), /composioDone/);
+  assert.match(render({ state: "unknown" }), /composioUnknown/);
+});
+
+test("shared review moves through the current item and summarizes each decision", t => {
+  const change = recipient => ({ operation: "composio", account: "demo@example.test", tool: "COMPOSIO_MULTI_EXECUTE_TOOL",
+    args: JSON.stringify({ tools: [{ tool_slug: "GMAIL_SEND_EMAIL", arguments: { recipient_email: recipient } }] }) });
+  const render = reviewRenderer(t, { id: "batch", change: change("one@example.test"), more: [change("two@example.test")] });
   const next = render({ state: "pending", index: 1, results: ["done"] });
   assert.match(next, /2 \/ 2/);
   assert.match(next, /two@example.test.*mailConfirmSend/);
@@ -1986,5 +1983,4 @@ test("shared review moves through the current item and summarizes each decision"
   const receipt = render({ state: "done", index: 2, results: ["done", "cancelled"] });
   assert.match(receipt, /one@example.test.*reviewItemConfirmed.*two@example.test.*reviewTaskSkipped/);
   assert.doesNotMatch(receipt, /obsidianConfirm/);
-  client.clear();
 });

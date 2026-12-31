@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { obsidianReviewCard, obsidianReviewKind, obsidianReviewState, type ObsidianReviewState } from "../shared/obsidian.ts";
+import { obsidianReviewCard, obsidianReviewKind, obsidianReviewRpc, obsidianReviewState, type ObsidianReviewState } from "../shared/obsidian.ts";
 import { readJson, writeJson } from "./json-file.ts";
 import { createKeyedSerialQueue } from "./serial-queue.ts";
 
@@ -19,10 +19,10 @@ export function createObsidianReviews(root: Promise<string>) {
     async stage(agentId: string, revision: string, [change, ...more]: Change[]) {
       const id = randomUUID();
       const data = obsidianReviewCard.parse({ id, change, ...(more.length && { more }) });
-      await writeJson(await file(id), { agentId, revision, change, more: data.more, state: "pending" }, { flush: true });
+      await writeJson(await file(id), { agentId, revision, change: data.change, more: data.more, state: "pending" }, { flush: true });
       return { type: "plugin", kind: obsidianReviewKind, id, version: 1, data } as const;
     },
-    resolve(id: string, agentId: string, botId: string, action: "status" | "confirm" | "cancel", index = 0,
+    resolve({ id, agentId, action, index = 0 }: z.infer<typeof obsidianReviewRpc.input>, botId: string,
       write: (revision: string, change: Change) => Promise<ObsidianReviewState>) {
       return queue(id)(async () => {
         const path = await file(id);

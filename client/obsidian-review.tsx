@@ -9,7 +9,9 @@ import { ActionBar, Button, FieldGroup, ReadField, ModalLoading, ModalText, Stat
 
 type Props = PluginTimelineItemProps<z.output<typeof obsidianReviewCard>>;
 
-const operations = { create: "obsidianCreate", append: "obsidianAppend", replace: "obsidianReplace" } as const;
+const operations = {
+  create: "obsidianCreate", append: "obsidianAppend", replace: "obsidianReplace",
+} as const;
 const results = {
   done: "obsidianWritten", cancelled: "obsidianCancelled", conflict: "obsidianConflict",
   connection_changed: "obsidianConnectionChanged", unknown: "obsidianUnknown", observed: "obsidianObserved", failed: "obsidianFailed",
@@ -51,7 +53,9 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
   });
   const icon = change.operation === "composio" ? "composio" : "obsidian";
   const resultLabel = (item: typeof first, value: keyof typeof results) => {
-    if (item.operation !== "composio" || value === "cancelled") return results[value];
+    if (value === "cancelled") return more.length ? "reviewTaskSkipped" : results.cancelled;
+    if (value === "done" && more.length) return "reviewItemConfirmed";
+    if (item.operation !== "composio") return results[value];
     return value === "done" ? "composioDone" : value === "connection_changed" ? "composioChanged" : "composioUnknown";
   };
   const describe = (item: typeof first) => {
@@ -65,47 +69,48 @@ function ObsidianReviewContent({ theme, host, item: { data: { id, change: first,
     } catch {}
     return { title: item.tool };
   };
-  const current = describe(change);
+  const { title, args, confirm } = describe(change);
+  const details = change.operation === "composio"
+    ? <FieldGroup theme={theme}>
+      <ReadField theme={theme} label={t("connectComposioAccount")}><ModalText theme={theme} wrap>{change.account}</ModalText></ReadField>
+      {!args && <ModalText theme={theme} strong wrap>{change.tool}</ModalText>}
+      {state === "pending" && (args ? Object.entries(args).map(([name, value]) => {
+        const label = fields.get(name as Parameters<typeof fields.get>[0]);
+        return <ReadField key={name} theme={theme} label={label ? t(label) : name}>
+          <ModalText theme={theme} wrap>{typeof value === "string" ? value : JSON.stringify(value)}</ModalText>
+        </ReadField>;
+      }) : <ModalText theme={theme} wrap>{change.args}</ModalText>)}
+    </FieldGroup>
+    : <>
+      {change.vault && <ModalText theme={theme} muted wrap>{t("obsidianTarget", { name: change.vault })}</ModalText>}
+      <ModalText theme={theme} strong wrap>{change.path}</ModalText>
+      <ModalText theme={theme} muted wrap>{t(operations[change.operation])}</ModalText>
+      {state === "pending" && <View style={{ padding: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+        <ModalText theme={theme} wrap>{change.markdown}</ModalText>
+      </View>}
+    </>;
   const complete = summary?.length === items.length;
-  const title = complete ? t("reviewComplete") : current.args ? current.title : t(icon === "composio" ? "composioReviewTitle" : "obsidianReviewTitle");
-  return <ConnectionNotice theme={theme} icon={icon} title={title} testID={icon + "-write-review"}
+  const heading = complete ? t("reviewComplete") : args ? title : t(icon === "composio" ? "composioReviewTitle" : "obsidianReviewTitle");
+  return <ConnectionNotice theme={theme} icon={icon} title={heading} testID={icon + "-write-review"}
     actions={more.length > 0 && !complete && <ModalText theme={theme} muted>{(index + 1) + " / " + items.length}</ModalText>}>
     {complete ? <View style={{ gap: 12 }}>{items.map((item, i) => {
       const value = summary[i];
       if (value === "pending") return null;
       const { title, args } = describe(item);
       const target = args?.recipient_email ?? args?.channel ?? args?.summary;
-      const label = value === "cancelled" ? "reviewTaskSkipped" : value === "done" ? "reviewItemConfirmed"
-        : resultLabel(item, value);
       return <View key={i} style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
         <View style={{ flexShrink: 1 }}><ModalText theme={theme} wrap>{title}{typeof target === "string" ? " · " + target : ""}</ModalText></View>
-        <View style={{ maxWidth: "50%" }}><ModalText theme={theme} muted wrap>{t(label)}</ModalText></View>
+        <View style={{ maxWidth: "50%" }}><ModalText theme={theme} muted wrap>{t(resultLabel(item, value))}</ModalText></View>
       </View>;
     })}</View> : <View style={{ gap: 8 }}>
-      {change.operation === "composio" ? <FieldGroup theme={theme}>
-        <ReadField theme={theme} label={t("connectComposioAccount")}><ModalText theme={theme} wrap>{change.account}</ModalText></ReadField>
-        {!current.args && <ModalText theme={theme} strong wrap>{change.tool}</ModalText>}
-        {state === "pending" && (current.args ? Object.entries(current.args).map(([name, value]) => {
-          const label = fields.get(name as Parameters<typeof fields.get>[0]);
-          return <ReadField key={name} theme={theme} label={label ? t(label) : name}>
-            <ModalText theme={theme} wrap>{typeof value === "string" ? value : JSON.stringify(value)}</ModalText>
-          </ReadField>;
-        }) : <ModalText theme={theme} wrap>{change.args}</ModalText>)}
-      </FieldGroup> : <>
-        {change.vault && <ModalText theme={theme} muted wrap>{t("obsidianTarget", { name: change.vault })}</ModalText>}
-        <ModalText theme={theme} strong wrap>{change.path}</ModalText>
-        <ModalText theme={theme} muted wrap>{t(operations[change.operation])}</ModalText>
-        {state === "pending" && <View style={{ padding: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-          <ModalText theme={theme} wrap>{change.markdown}</ModalText>
-        </View>}
-      </>}
+      {details}
       {query.isPending ? <ModalLoading theme={theme} label={t("loading")} />
         : query.isError || !state ? <Status theme={theme} text={t("connectUnavailable")} />
         : state !== "pending" && <ModalText theme={theme} wrap>{t(resultLabel(change, state))}</ModalText>}
       {update.isError && <Status theme={theme} text={t("connectUnavailable")} />}
       {state === "pending" && <ActionBar>
         <Button theme={theme} quiet label={t(more.length ? "reviewSkipItem" : "cancel")} disabled={update.isPending} onPress={() => update.mutate("cancel")} />
-        <Button theme={theme} primary busy={update.isPending} label={t(current.confirm ?? "obsidianConfirm")} onPress={() => update.mutate("confirm")} />
+        <Button theme={theme} primary busy={update.isPending} label={t(confirm ?? "obsidianConfirm")} onPress={() => update.mutate("confirm")} />
       </ActionBar>}
     </View>}
   </ConnectionNotice>;

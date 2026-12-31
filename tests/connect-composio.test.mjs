@@ -12,7 +12,7 @@ import { createComposioProvider } from "../server/connect-composio.ts";
 const readTool = "COMPOSIO_SEARCH_TOOLS";
 const execute = "COMPOSIO_MULTI_EXECUTE_TOOL";
 const meta = [readTool, "COMPOSIO_GET_TOOL_SCHEMAS", execute];
-const action = tool_slug => ({ tools: [{ tool_slug, arguments: {} }], sync_response_to_workbench: false });
+const action = (...tools) => ({ tools: tools.map(tool_slug => ({ tool_slug, arguments: {} })), sync_response_to_workbench: false });
 const origin = "https://backend.composio.dev";
 const mcp = "https://app.composio.dev/tool_router/v3/trs_demo/mcp";
 const credentials = { "x-user-api-key": "fake-private-key", "x-org-id": "org_personal", "x-project-id": "proj_personal" };
@@ -38,15 +38,8 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       scoped();
       if (options.method === "DELETE") return new Response(null, { status: 405 });
       const req = JSON.parse(options.body);
-      if (req.result && pending) {
-        const { send, tool } = pending;
-        pending = undefined;
-        const approved = req.result.action === "accept" && req.result.content.decision === "approve";
-        if (approved) controls.calls.push(tool);
-        send(approved);
-        return new Response(null, { status: 202 });
-      }
-      if (req.id === undefined) return new Response(null, { status: 202 });
+      if (req.result) pending.resolve(req.result.action === "accept" && req.result.content.decision === "approve");
+      if (req.result || req.id === undefined) return new Response(null, { status: 202 });
       if (controls.expired) return new Response(null, { status: 401 });
       const result = {
         initialize: { protocolVersion: req.params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } },
@@ -56,30 +49,27 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       }[req.method];
       if (req.method === "tools/list") controls.listings++;
       if (req.method === "tools/call") {
-        if (req.params.name === execute) {
-          if (controls.executeStatus) return Response.json({}, { status: controls.executeStatus });
-          const tool = req.params.arguments.tools[0].tool_slug;
-          if (tool === "SLACK_FAILED") return Response.json({ jsonrpc: "2.0", id: req.id, result: { isError: true, content: [] } });
-          if (tool === "GITHUB_GET_THE_AUTHENTICATED_USER") {
-            controls.calls.push(tool);
-            return Response.json({ jsonrpc: "2.0", id: req.id, result });
-          }
+        const tool = req.params.name === execute ? req.params.arguments.tools[0].tool_slug : req.params.name;
+        if (req.params.name === execute && controls.executeStatus) return Response.json({}, { status: controls.executeStatus });
+        if (tool === "SLACK_FAILED") return Response.json({ jsonrpc: "2.0", id: req.id, result: { isError: true, content: [] } });
+        if (req.params.name === execute && tool !== "GITHUB_GET_THE_AUTHENTICATED_USER") {
           const body = new ReadableStream({
-            start(controller) {
+            async start(controller) {
+              pending = Promise.withResolvers();
               const emit = message => controller.enqueue(new TextEncoder().encode("event: message\ndata: " + JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n\n"));
-              pending = { tool, send(approved) {
-                emit({ id: req.id, result: { ...result, structuredContent: {
-                  successful: true, data: { results: [controls.emptyResult ? {} : { response: { successful: !controls.innerError } }] },
-                }, isError: !approved || controls.error } });
-                controller.close();
-              } };
               emit({ id: 100, method: "elicitation/create", params: { message: "Approve " + tool,
                 requestedSchema: { type: "object", properties: { decision: { type: "string", enum: ["approve", "deny"] } }, required: ["decision"] } } });
+              const approved = await pending.promise;
+              if (approved) controls.calls.push(tool);
+              const item = controls.emptyResult ? {} : { response: { successful: !controls.innerError } };
+              emit({ id: req.id, result: { ...result, isError: !approved || controls.error,
+                structuredContent: { successful: true, data: { results: [item] } } } });
+              controller.close();
             },
           });
           return new Response(body, { headers: { "content-type": "text/event-stream" } });
         }
-        controls.calls.push(req.params.name);
+        controls.calls.push(tool);
         if (controls.hold) await controls.hold(options.signal);
       }
       return Response.json({ jsonrpc: "2.0", id: req.id, result });
@@ -116,7 +106,6 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       assert.equal(config.manage_connections.enable, false);
       assert.equal(config.workbench.enable, false);
       assert.equal(config.proxy_execute.enable, false);
-
       return Response.json({ session_id: "trs_demo", config: { tags: controls.noApproval ? {} : config.tags }, mcp: { type: "http", url: controls.mcpUrl } });
     }
     if (path === "/org/consumer/connected_toolkits") {
@@ -305,12 +294,16 @@ test("Composio lists apps when the API omits echoed project and user IDs", async
   await assert.rejects(connect.details("composio", revision), { message: "failed" });
 });
 
+async function signIn(t, options = {}, expected = "connected") {
+  const app = await fixture(t);
+  Object.assign(app.controls, { linked: true }, options);
+  await app.connect.begin("composio", "en");
+  await app.state(expected);
+  return app;
+}
+
 test("Composio discovers connected tools and requires one owner confirmation per write", async (t) => {
-  const { root, controls, connect, state } = await fixture(t);
-  controls.apps = ["slack"];
-  controls.linked = true;
-  await connect.begin("composio", "en");
-  await state("connected");
+  const { root, controls, connect, state } = await signIn(t, { apps: ["slack"] });
   const handlers = new Map();
   const cards = [];
   const paseo = { agents: { ref: (id) => ({ refresh: async () => ({ agent: { id } }),
@@ -319,8 +312,8 @@ test("Composio discovers connected tools and requires one owner confirmation per
   const api = registerConnectAgent({ handle: ({ name }, handler) => handlers.set(name, handler) },
     Promise.resolve(root), Promise.resolve(connect), async ({ id }) => id === "runner" ? { botId: "sender", reviewAgentId: "a" }
       : { botId: id === "a" ? owner : "digest", reviewAgentId: id });
-  const call = (id, tool, args = action(tool)) => api.tool.execute({ app: "composio", task: "Demo",
-    ...(tool ? { action: "call", tool: execute, args } : { action: "discover" }) }, { agent: { id }, paseo });
+  const call = (id, args) => api.tool.execute({ app: "composio", task: "Demo",
+    ...(args ? { action: "call", tool: execute, args } : { action: "discover" }) }, { agent: { id }, paseo });
   const names = async id => JSON.parse((await call(id)).text).tools.map(tool => tool.name);
   assert.deepEqual(await names("b"), meta);
   assert.deepEqual(controls.session.toolkits, ["slack"]);
@@ -331,79 +324,66 @@ test("Composio discovers connected tools and requires one owner confirmation per
   assert.deepEqual(controls.session.tags.enable, ["readOnlyHint", "createHint", "updateHint", "destructiveHint"]);
   assert.deepEqual(controls.session.tags.require_approval, ["createHint", "updateHint", "destructiveHint"]);
   const write = "SLACK_POST_MESSAGE";
-  const batch = { ...action(write), tools: [write, "SLACK_CREATE_CHANNEL", "SLACK_ADD_REACTION"].map(tool => action(tool).tools[0]) };
+  const review = (id, extra) => handlers.get("obsidian-review")({ id, action: "confirm", agentId: "a", ...extra }, { paseo });
+  async function stage(args = action(write), moreCount = 0, expected = /awaiting confirmation/) {
+    assert.match((await call("a", args)).text, expected);
+    await api.publish(paseo, "a");
+    const { id, change, more } = cards.at(-1).data;
+    assert.equal(change.tool, execute);
+    assert.deepEqual(JSON.parse(change.args), { ...args, tools: args.tools.slice(0, 1) });
+    assert.equal(more?.length ?? 0, moreCount);
+    return id;
+  }
   const listings = controls.listings;
-  assert.match((await call("a", write, batch)).text, /awaiting confirmation/);
+  const batch = await stage(action(write, "SLACK_CREATE_CHANNEL", "SLACK_ADD_REACTION"), 2);
   assert.equal(controls.listings - listings, 1);
-  await api.publish(paseo, "a");
-  const multi = cards.at(-1).data;
-  assert.equal(multi.more.length, 2);
-  const vote = (index, action = "confirm") => handlers.get("obsidian-review")({ action, index, agentId: "a", id: multi.id }, { paseo });
   assert.deepEqual(controls.calls, []);
-  assert.equal((await vote(1)).index, 0);
-  const votes = await Promise.all([vote(0), vote(0)]);
+  assert.equal((await review(batch, { index: 1 })).index, 0);
+  const votes = await Promise.all([review(batch, { index: 0 }), review(batch, { index: 0 })]);
   assert.deepEqual(votes.map(x => x.index), [1, 1]);
-  assert.equal((await vote(1, "cancel")).index, 2);
-  assert.deepEqual((await vote(2)).results, ["done", "cancelled", "done"]);
-  assert.deepEqual((await vote(0, "status")).results, ["done", "cancelled", "done"]);
+  assert.equal((await review(batch, { index: 1, action: "cancel" })).index, 2);
+  assert.deepEqual((await review(batch, { index: 2 })).results, ["done", "cancelled", "done"]);
+  assert.deepEqual((await review(batch, { index: 0, action: "status" })).results, ["done", "cancelled", "done"]);
   assert.deepEqual(controls.calls, [write, "SLACK_ADD_REACTION"]);
   controls.calls.length = 0;
-  assert.match((await call("b", write)).text, /awaiting confirmation/);
-  assert.equal((await call("a", "GITHUB_GET_THE_AUTHENTICATED_USER")).text, "CONNECT_TOOL_DENIED");
-  assert.equal((await call("a", write, { bad: true })).text, "CONNECT_INVALID_ARGUMENTS");
-  async function stage() {
-    assert.match((await call("a", write)).text, /awaiting confirmation/);
-    await api.publish(paseo, "a");
-    const { id, change } = cards.at(-1).data;
-    assert.equal(change.tool, execute);
-    assert.deepEqual(JSON.parse(change.args), action(write));
-    return (agentId = "a", action = "confirm") => handlers.get("obsidian-review")({ id, agentId, action }, { paseo });
-  }
-  const mixed = { ...action(write), tools: [write, "SLACK_FAILED", "SLACK_ADD_REACTION"].map(tool => action(tool).tools[0]) };
-  const mixedResult = await call("a", write, mixed);
-  assert.match(mixedResult.text, /SLACK_FAILED/);
-  await api.publish(paseo, "a");
-  const interrupted = cards.at(-1).data;
-  assert.equal(interrupted.more.length, 1);
-  const file = join(root, "connect", "obsidian-reviews", interrupted.id + ".json");
+  assert.match((await call("b", action(write))).text, /awaiting confirmation/);
+  assert.equal((await call("a", action("GITHUB_GET_THE_AUTHENTICATED_USER"))).text, "CONNECT_TOOL_DENIED");
+  assert.equal((await call("a", { bad: true })).text, "CONNECT_INVALID_ARGUMENTS");
+  const interrupted = await stage(action(write, "SLACK_FAILED", "SLACK_ADD_REACTION"), 1, /SLACK_FAILED/);
+  const file = join(root, "connect", "obsidian-reviews", interrupted + ".json");
   const saved = JSON.parse(await readFile(file, "utf8"));
   await writeFile(file, JSON.stringify({ ...saved, state: "applying" }));
-  const resume = (action, index) => handlers.get("obsidian-review")({ action, index, agentId: "a", id: interrupted.id }, { paseo });
-  assert.deepEqual(await resume("status", 0), { state: "pending", index: 1, results: ["unknown"] });
-  assert.deepEqual((await resume("cancel", 1)).results, ["unknown", "cancelled"]);
-  const approve = await stage();
-  assert.deepEqual(await approve("b"), {});
+  assert.deepEqual(await review(interrupted, { index: 0, action: "status" }), { state: "pending", index: 1, results: ["unknown"] });
+  assert.deepEqual((await review(interrupted, { index: 1, action: "cancel" })).results, ["unknown", "cancelled"]);
+  const single = await stage();
+  assert.deepEqual(await review(single, { agentId: "b" }), {});
   owner = "digest";
-  assert.deepEqual(await approve(), {});
+  assert.deepEqual(await review(single), {});
   owner = "sender";
   assert.deepEqual(controls.calls, []);
-  assert.deepEqual(await Promise.all([approve(), approve()]), [{ state: "done" }, { state: "done" }]);
-  assert.match((await call("runner", write)).text, /awaiting confirmation/);
+  assert.deepEqual(await Promise.all([review(single), review(single)]), [{ state: "done" }, { state: "done" }]);
+  assert.match((await call("runner", action(write))).text, /awaiting confirmation/);
   const background = cards.at(-1);
   assert.equal(background.agentId, "a");
-  assert.equal((await handlers.get("obsidian-review")({ action: "confirm", agentId: "a", id: background.id }, { paseo })).state, "done");
+  assert.equal((await review(background.id)).state, "done");
   assert.equal(controls.requests.filter(path => path === "/tool_router/session").length, 1);
-  const cancel = await stage();
-  await cancel("a", "cancel");
-  assert.equal((await cancel()).state, "cancelled");
-  const failure = await stage();
-  controls.error = true;
-  assert.equal((await failure()).state, "unknown");
-  assert.equal((await failure()).state, "unknown");
-  controls.error = false;
-  controls.innerError = true;
-  const inner = await stage();
-  assert.equal((await inner()).state, "unknown");
-  controls.innerError = false;
-  controls.emptyResult = true;
-  const empty = await stage();
-  assert.equal((await empty()).state, "unknown");
-  controls.emptyResult = false;
+  const large = action(write);
+  large.tools[0].arguments.text = "x".repeat(23_860);
+  const cancel = await stage(large);
+  await review(cancel, { action: "cancel" });
+  assert.equal((await review(cancel)).state, "cancelled");
+  for (const fault of ["error", "innerError", "emptyResult"]) {
+    controls[fault] = true;
+    const id = await stage();
+    assert.equal((await review(id)).state, "unknown", fault);
+    assert.equal((await review(id)).state, "unknown", fault);
+    controls[fault] = false;
+  }
   const stale = await stage();
   await connect.disconnect("composio");
   await connect.begin("composio", "en");
   await state("connected");
-  assert.equal((await stale()).state, "connection_changed");
+  assert.equal((await review(stale)).state, "connection_changed");
   assert.deepEqual(controls.calls, [write, write, write, write, write]);
   controls.apps = ["github"];
   controls.sessionDelay = 40;
@@ -416,21 +396,13 @@ test("Composio discovers connected tools and requires one owner confirmation per
 });
 
 test("Composio blocks execution if the session did not enable approval", async t => {
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  controls.noApproval = true;
-  await connect.begin("composio", "en");
-  await state("failed");
+  const { controls } = await signIn(t, { noApproval: true }, "failed");
   assert.deepEqual(controls.calls, []);
 });
 
 test("Composio batches propagate connection and proxy failures", async t => {
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  await connect.begin("composio", "en");
-  await state("connected");
-  const args = action("GITHUB_GET_THE_AUTHENTICATED_USER");
-  args.tools.push(...action("GITHUB_LIST_REPOS").tools);
+  const { controls, connect } = await signIn(t);
+  const args = action("GITHUB_GET_THE_AUTHENTICATED_USER", "GITHUB_LIST_REPOS");
   for (const [status, reason] of [[407, "proxy_failed"], [403, "permission"], [401, "reauthorize"]]) {
     controls.executeStatus = status;
     await assert.rejects(connect.read("composio", execute, args), { message: reason });

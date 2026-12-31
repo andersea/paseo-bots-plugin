@@ -419,32 +419,27 @@ export default function contribute(server: PluginServerContext) {
   }
 
   async function connectOwner(agent: AgentIdentity, paseo: Paseo) {
-    if (agent.archivedAt || agent.metadata?.[EXTRACTOR_METADATA_KEY] !== undefined) return undefined;
-    const store = await ready;
-    if (agent.metadata?.[unverifiedHubLaunch] === true) return undefined;
+    if (agent.archivedAt || agent.metadata?.[EXTRACTOR_METADATA_KEY] !== undefined || agent.metadata?.[unverifiedHubLaunch] === true) return;
     if (agent.metadata?.[EVENT_RUN_KEY] !== undefined || mcpScheduleAgents.has(agent.id) ||
         agent.labels?.["paseo.schedule-run"] || agent.labels?.["paseo.schedule-id"] ||
         agent.metadata?.[scheduleRunKey] !== undefined) {
       const owner = await mcpOwner(agent, "refresh");
       return owner && { botId: owner.bot.id, reviewAgentId: owner.bot.agentId };
     }
+    const store = await ready;
+    const chat = (bot?: Assistant) => bot && { botId: bot.id, reviewAgentId: agent.id };
     if (hasDelegationMarkers(agent)) {
       const record = await (await delegations).chatIdentity(agent);
-      if (!record || !(await store.list()).some((bot) => bot.id === record.botId && agent.cwd === store.workspace(bot.id))) return;
-      return { botId: record.botId, reviewAgentId: agent.id };
+      return record && chat((await store.list()).find(bot => bot.id === record.botId && agent.cwd === store.workspace(bot.id)));
     }
-    if (!agent.workspaceId) return undefined;
+    if (!agent.workspaceId) return;
     const bots = await store.list();
     const bot = await resolveBotForAgent(store, bots, agent);
-    if (!bot) {
-      const secondary = bots.find((item) => isVerifiedSecondaryChat(item, agent) && agent.cwd === store.workspace(item.id) &&
-        !item.history.includes(agent.id) && !agent.parentAgentId && !agent.labels?.["paseo.parent-agent-id"]);
-      return secondary && { botId: secondary.id, reviewAgentId: agent.id };
-    }
-    const owner = { botId: bot.id, reviewAgentId: agent.id };
-    if (agent.id === bot.agentId || agent.id === openingBots.get(bot.id) || agent.workspaceId === bot.mcpChatWorkspaceId) return owner;
+    if (!bot) return chat(bots.find((item) => isVerifiedSecondaryChat(item, agent) && agent.cwd === store.workspace(item.id) &&
+      !item.history.includes(agent.id) && !agent.parentAgentId && !agent.labels?.["paseo.parent-agent-id"]));
+    if (agent.id === bot.agentId || agent.id === openingBots.get(bot.id) || agent.workspaceId === bot.mcpChatWorkspaceId) return chat(bot);
     const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh().catch(() => null);
-    return workspace?.id === agent.workspaceId && isBotWorkspace(workspace, agent.cwd, join(await dataPath, "bots")) ? owner : undefined;
+    if (workspace?.id === agent.workspaceId && isBotWorkspace(workspace, agent.cwd, join(await dataPath, "bots"))) return chat(bot);
   }
 
   async function assertBotAgent(paseo: Paseo, store: Awaited<typeof ready>, bot: Assistant, agentId: string) {

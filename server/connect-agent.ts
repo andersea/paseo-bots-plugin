@@ -39,7 +39,7 @@ const canRetry = new Set(["CONNECT_INVALID_ARGUMENTS", "CONNECT_TOOL_DENIED", "C
 export function registerConnectAgent(server: PluginServerContext, root: Promise<string>, service: Promise<ReturnType<typeof createConnect>>,
   ownsChat: (agent: Agent, paseo: Paseo) => Promise<{ botId: string; reviewAgentId?: string | null } | undefined>, meetings?: ReturnType<typeof registerMeetingAgent>) {
   const queue = createKeyedSerialQueue<string>();
-  const reviews = createObsidianReviews(root);
+  const obsidianReviews = createObsidianReviews(root);
   const pending = new Map<string, TimelineItem[]>();
   function publishAfterTurn(agentId: string, item: TimelineItem) {
     const items = pending.get(agentId);
@@ -97,8 +97,8 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
             }
             if (saved.resumed) return { resumed: true };
             return connect.useRevision(currentConnectApp(card.app), revision, async () => {
-              const prefix = card.app === "obsidian"
-                ? "Continue the original request using Obsidian. Stage any write for confirmation."
+              const prefix = saved.app === "obsidian" || saved.app === "composio"
+                ? "Continue the original request using " + connectApps[saved.app].name + ". Stage any write for confirmation."
                 : "Continue this read-only request in this chat. Use the authorized app and include source links.";
               const chat = paseo.agents.ref(card.agentId);
               const message = prefix + " Reply in the language of the original request.\n\n" + saved.task;
@@ -124,12 +124,12 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
     }
   });
 
-  server.handle(obsidianReviewRpc, async ({ action, id, agentId, index }, { paseo }) => {
+  server.handle(obsidianReviewRpc, async (request, { paseo }) => {
     try {
-      const owner = await validChat(paseo, agentId);
+      const owner = await validChat(paseo, request.agentId);
       if (!owner) return {};
       const connect = await service;
-      return await reviews.resolve(id, agentId, owner.botId, action, index, async (revision, change) => {
+      return await obsidianReviews.resolve(request, owner.botId, async (revision, change) => {
         try {
           if (change.operation === "composio") {
             await connect.read("composio", change.tool, JSON.parse(change.args), revision, true);
@@ -213,7 +213,7 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
               const current = await connect.useObsidian(state.revision, (credential, signal) => readObsidian(credential, change.path, signal, change.vault));
               if (current.version !== change.version) return { isError: true, text: "Read the current Obsidian note and prepare the change again." };
             }
-            publishAfterTurn(agent.id, await reviews.stage(agent.id, state.revision, [change]));
+            publishAfterTurn(agent.id, await obsidianReviews.stage(agent.id, state.revision, [change]));
             return { text: "The Obsidian change is awaiting confirmation. Tell the user to review the card. No write has been performed." };
           }
           const result = JSON.stringify(await connect.read(app, request.tool, request.args, state.revision));
@@ -223,8 +223,8 @@ export function registerConnectAgent(server: PluginServerContext, root: Promise<
             const target = owner.reviewAgentId;
             if (!target || (await validChat(paseo, target))?.botId !== owner.botId) throw new Error("CONNECT_UNAVAILABLE");
             if (JSON.stringify(error.pending).length > 24_000) return { isError: true, text: "Split the Composio review into smaller requests." };
-            const item = await reviews.stage(target, state.revision, error.pending.map(args => ({
-              operation: "composio", botId: owner.botId, account: state.account, tool: request.tool, args: JSON.stringify(args, null, 2),
+            const item = await obsidianReviews.stage(target, state.revision, error.pending.map(args => ({
+              operation: "composio", botId: owner.botId, account: state.account, tool: request.tool, args: JSON.stringify(args),
             })));
             if (target === agent.id) publishAfterTurn(target, item);
             else await paseo.agents.ref(target).timeline.append(item);
