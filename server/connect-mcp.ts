@@ -20,12 +20,13 @@ async function session<T>(app: ConnectDefinition, raw: ConnectCredential, { sign
 }
 
 export async function withConnectMcp<T>(url: string, headers: Record<string, string>, signal: AbortSignal,
-  use: (client: Client) => Promise<T>, fetcher = connectFetch) {
+  use: (client: Client) => Promise<T>, fetcher = connectFetch, elicitation = false) {
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     fetch: (url, init) => fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
     requestInit: { redirect: "error", headers },
   });
-  const client = new Client({ name: "Paseo Bots", version: "1.0.0" });
+  const client = new Client({ name: "Paseo Bots", version: "1.0.0" },
+    elicitation ? { capabilities: { elicitation: { form: {} } } } : undefined);
   try {
     await client.connect(transport, { signal, timeout: 25_000 });
     return await use(client);
@@ -54,13 +55,11 @@ export async function discover(client: Client, signal: AbortSignal) {
   return tools;
 }
 
-export async function callDiscoveredTool(client: Client, name: string, args: ConnectArgs, signal: AbortSignal,
-  check?: (tool: Awaited<ReturnType<typeof discover>>[number]) => void) {
+export async function callDiscoveredTool(client: Client, name: string, args: ConnectArgs, signal: AbortSignal) {
   const tool = (await discover(client, signal)).find(({ name: candidate }) => candidate === name);
   if (!tool) throw new Error("CONNECT_TOOL_DENIED");
   const validator = new AjvJsonSchemaValidator().getValidator(tool.inputSchema);
   if (!validator(args).valid) throw new Error("CONNECT_INVALID_ARGUMENTS");
-  check?.(tool);
   return client.callTool({ name, arguments: args }, undefined, { signal, timeout: 25_000 });
 }
 
