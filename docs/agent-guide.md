@@ -342,6 +342,10 @@ With consent, repeat on hardware using numbered utterances. Switch only input, o
 
 Open **Connect apps → Email** from the plugin settings for existing accounts, permissions, and connection forms. Bot chat and event links can open that page directly. In a connected app’s details, check the account and scope before disconnecting. Cancel keeps the connection active. Confirming removes access for Bots on this host until you reconnect.
 
+The current main chat keeps the Bot's default sender and can prepare email event cards even when private MCP access is pending or read-only. A verified secondary chat can use the Bot's mailbox. Open the main chat to set up a new email event.
+
+For scheduled mail, Paseo must confirm the running Agent and workspace. If the run cannot be verified, report the blocker and check the run status before retrying. Sending from a Bot schedule or an incoming email event uses that action's review settings and routes the draft to the Bot's main chat. Ordinary project schedules use the host mailbox.
+
 | Feature | Problem it solves | Prompt for the Agent |
 | --- | --- | --- |
 | Connect and authorize an account | Connects Outlook.com, Microsoft 365, or IMAP on the host. Sending and modifying mail may require separate provider permissions. Available operations depend on host version, connection status, and authorization. | Check whether the accounting mailbox is already connected, which connection methods are supported, and which permissions are missing. If a new connection is needed, open the secure configuration card and tell me where to authorize it on the card or the provider's site. |
@@ -408,6 +412,10 @@ For a retry, change the target instruction in a second view and verify that the 
 ## Verify tool input schemas
 
 Follow the [tool input schema checks](common-mistakes.md#exposing-a-union-at-the-root-of-a-tool-input-schema) to verify built-in tools and mailbox validation.
+
+## Verify mailbox ownership
+
+Run `node --experimental-strip-types --test tests/mail-review.test.mjs tests/agent-scope.test.mjs`. Check that a scheduled call without launch labels uses the Bot's default sender after registration and that an unregistered, completed or reassigned run cannot create a draft. Verify that chat-only exemptions leave schedule and email event drafts pending. After a main chat change, check the sender and email event card in the new chat and verify that private MCP permissions stay unchanged.
 
 ## Verify mailbox attachments
 
