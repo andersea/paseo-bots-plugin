@@ -244,6 +244,8 @@ Test two new tabs, `/clear`, conflicting edits and a failed send. On Web and des
 
 Use a fresh temporary `PASEO_HOME`, unused loopback port, disabled relay and separate browser profile. Install the worktree or release candidate only there. Confirm browser connection and `paseo plugin ls` reporting `running` before and after testing. Keep that host available for review. Check English, Simplified Chinese and Korean with demo data in light and dark themes, narrow layouts and larger text.
 
+For a stable release, compare the version in `package.json`, both project versions in `package-lock.json` and the version in `npm pack --dry-run --json`. Verify that the release tag and both commit fields in the marketplace entry point to the same commit on `main`.
+
 Use `npm ci` for development. In a clean production checkout run `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` then `node server/prebuild.mjs`. After dependency entry changes run `npm run prepare`. Verify that the daemon client, mail transports and MCP client initialize on first use. Test schedule pause and resume, a mailbox read and app discovery. The smoke scripts use the same verified local endpoint as the plugin, including owner sockets.
 
 Run `npm run typecheck`, `npm test` and `node tests/paseo-smoke.mjs`. Compare both test sets against the same implementation, Node version and fixtures, including per-file uncovered lines. Node coverage excludes separately evaluated UI bundles. Verify those in Web. For optional replay set `MINUTES_DEMO_OUTPUT` to a folder of five synthetic Markdown transcripts.
