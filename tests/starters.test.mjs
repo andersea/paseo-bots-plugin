@@ -1,16 +1,13 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { createStarters, deliverStarter, ensureIntro } from "../server/starters.ts";
 
 const bot = "bot:a", team = "team:a";
 const first = { name: " Morning ", content: " Check my calendar. " };
 const other = { name: "", content: "Check mail" };
 async function setup(t) {
-  const root = await mkdtemp(join(tmpdir(), "starters-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   return { store: createStarters(root), root };
 }
 test("manual edits enforce three entries, unique labels and content, revision and owner", async t => {

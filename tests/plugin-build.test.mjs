@@ -1,6 +1,33 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { build } from "esbuild";
+
+test("loading plugin dependencies defers daemon, mail and MCP clients until first use", async t => {
+  const clients = new Set(["@getpaseo/client", "imapflow", "nodemailer"]);
+  const loaded = new Set();
+  const hooks = registerHooks({ resolve(name, context, next) {
+    if (clients.has(name)) loaded.add(name);
+    if (name.startsWith("@modelcontextprotocol/sdk/")) loaded.add("mcp");
+    return next(name, context);
+  } });
+  t.after(() => hooks.deregister());
+  const deps = await import("#server-dependencies");
+  await import("../server/connect-apple.ts");
+  await import("../server/connect-composio.ts");
+  assert.equal(loaded.size, 0);
+  assert.equal(deps.convert("<p>Example</p>"), "Example");
+  assert.equal(loaded.size, 0);
+  const daemon = deps.daemonSdk();
+  assert.deepEqual(loaded, new Set(["@getpaseo/client"]));
+  assert.equal(daemon, deps.daemonSdk());
+  const mail = deps.mailSdk();
+  assert.deepEqual(loaded, clients);
+  assert.equal(mail, deps.mailSdk());
+  const mcp = deps.mcpSdk();
+  assert.deepEqual(loaded, new Set([...clients, "mcp"]));
+  assert.equal(mcp, deps.mcpSdk());
+});
 
 for (const [target, options, limit] of [
   ["server", { entryPoints: ["index.server.ts"], platform: "node", target: "node20" }, 150],

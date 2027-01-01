@@ -1,17 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, open, writeFile, readFile, rename, rm, unlink } from "node:fs/promises";
+import { open, writeFile, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { createTranscript } from "../server/meeting-transcript.ts";
 import { bindOriginal } from "../server/minutes-original.ts";
 
 const event = (line, text = "會議原文") => ({ line, ts: "2026-12-16T10:00:00.123456789+08:00",
   duration_ms: 700, offset_ms: line * 800, speaker: null, text });
+
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), "minutes-original-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const path = join(root, "live-transcript.jsonl");
+  const path = join(await tempDir(t), "live-transcript.jsonl");
   const row = event(1);
   await writeFile(path, JSON.stringify(row) + "\n");
   const source = await bindOriginal(path);
@@ -19,21 +18,36 @@ async function fixture(t) {
   return { path, source, row };
 }
 
-for (const fault of ["missing", "replacement", "reuse", "offset", "duration", "truncated"]) {
-  test("native JSONL rejects " + fault + " before snapshotting foreign text", async t => {
-    const { path, source, row } = await fixture(t);
-    if (fault === "missing") await unlink(path);
-    if (fault === "replacement") {
-      await rename(path, path + ".old");
-      await writeFile(path, JSON.stringify(row) + "\n");
-    }
-    if (fault === "reuse") await writeFile(path, JSON.stringify(event(1, "別場會議")) + "\n");
-    if (fault === "offset") row.offset_ms++;
-    if (fault === "duration") row.duration_ms++;
-    if (fault === "truncated") await writeFile(path, '{"line":1');
-    assert.deepEqual(await source.snapshot([row], true), []);
-    assert.equal(source.failed, true);
-  });
+const fileFaults = {
+  missing: ({ path }) => unlink(path),
+  replaced: async ({ path, row }) => {
+    await rename(path, path + ".old");
+    await writeFile(path, JSON.stringify(row) + "\n");
+  },
+  "same-size edit": ({ path }) => writeFile(path, JSON.stringify(event(1, "別場會議")) + "\n"),
+};
+
+for (const staged of [false, true]) {
+  const faults = staged ? { ...fileFaults, truncated: ({ path }) => writeFile(path, "") } : {
+    ...fileFaults,
+    truncated: ({ path }) => writeFile(path, '{"line":1'),
+    offset: ({ row }) => row.offset_ms++,
+    duration: ({ row }) => row.duration_ms++,
+  };
+  for (const [fault, corrupt] of Object.entries(faults)) {
+    test(`original rejects ${fault} ${staged ? "after" : "before"} staging`, async t => {
+      const file = await fixture(t);
+      const { source, row } = file;
+      if (staged) {
+        assert.deepEqual(await source.snapshot([row], false), [JSON.stringify(row)]);
+        await source.close();
+      }
+      await corrupt(file);
+      assert.deepEqual(await source.snapshot(staged ? [] : [row], true), []);
+      assert.equal(source.failed, true);
+      assert.equal(source.confirmed, false);
+    });
+  }
 }
 
 test("snapshot is taken from the actual file and an unmatched trailing line is flagged", async t => {
@@ -47,8 +61,8 @@ test("snapshot is taken from the actual file and an unmatched trailing line is f
   assert.equal(await readFile(path, "utf8"), original);
 });
 
-test("unlinked file uses one handle, bounded pages, concurrent readers and closes on release", async t => {
-  const { path } = await fixture(t);
+test("an unlinked transcript serves bounded concurrent pages and verified citations after eviction", async t => {
+  const path = join(await tempDir(t), "live-transcript.jsonl");
   let handle, opened = 0;
   const log = createTranscript(async () => {
     opened++;
@@ -58,7 +72,8 @@ test("unlinked file uses one handle, bounded pages, concurrent readers and close
   });
   t.after(() => log.close());
   const batch = start => Array.from({ length: 100 }, (_, i) => ({
-    seq: start + i, segment: 1, line: start + i, elapsedMs: i, text: "文字".repeat(200),
+    seq: start + i, segment: 1, line: start + i, elapsedMs: (start + i - 1) * 250,
+    text: "文字".repeat(200), native: start + i === 1 ? undefined : "{}",
   }));
   for (let i = 1; i < 2000; i += 100) await log.append(batch(i));
   const [early, later] = await Promise.all([log.page(0, 100), log.page(1700, 50), log.append(batch(2001))]);
@@ -68,6 +83,10 @@ test("unlinked file uses one handle, bounded pages, concurrent readers and close
   const previous = await log.page(0, 100, later[0].seq);
   assert.equal(previous.at(-1).seq, 1700);
   assert.equal(log.failed, false);
+  assert.equal(log.time(5, new Set()), 1000);
+  assert.equal(log.time(1, new Set()), undefined);
+  assert.equal(log.time(5, new Set([1])), undefined);
+  assert.equal(log.time(2101, new Set()), undefined);
   assert.equal(opened, 1);
   assert.equal((await handle.stat()).nlink, 0);
   await log.close();
@@ -90,15 +109,6 @@ test("disk failure exposes only available live coverage and never substitutes di
   await log.close();
 });
 
-test("final verification detects same-size edits to already streamed native bytes", async t => {
-  const { path, source, row } = await fixture(t);
-  await source.snapshot([row], false);
-  await source.close();
-  await writeFile(path, JSON.stringify(event(1, "其他內容")) + "\n");
-  await source.snapshot([], true);
-  assert.equal(source.failed, true);
-});
-
 for (const nativeGap of [false, true]) {
   test("verified rows on both sides of a missing event, native gap " + nativeGap, async t => {
     const { path, source } = await fixture(t);
@@ -114,53 +124,34 @@ for (const nativeGap of [false, true]) {
   });
 }
 
-for (const fault of ["missing", "truncated", "replaced"]) {
-  test("final pass rejects already staged records when the original is " + fault, async t => {
-    const { path, row, source } = await fixture(t);
-    await source.snapshot([row], false);
-    await source.close();
-    if (fault === "missing") await unlink(path);
-    if (fault === "truncated") await writeFile(path, "");
-    if (fault === "replaced") {
-      await rename(path, path + ".saved");
-      await writeFile(path, JSON.stringify(row) + "\n");
-    }
-    await source.snapshot([], true);
-    assert.equal(source.failed, true);
-    assert.equal(source.confirmed, false);
-  });
-}
-
 test("disk pressure preserves committed evidence and retries the pending batch", async t => {
-  const { path } = await fixture(t);
+  const path = join(await tempDir(t), "live-transcript.jsonl");
   const file = await open(path + ".log", "wx+", 0o600);
   const log = createTranscript(async () => file);
   t.after(() => log.close());
   const row = seq => ({ seq, segment: 1, line: seq, text: "原文", native: "{}", elapsedMs: seq * 100 });
   await log.append([row(1)]);
-  const original = { write: file.write, writeFile: file.writeFile };
-  file.write = file.writeFile = async () => { throw Error("ENOSPC"); };
+  const write = t.mock.method(file, "write", async () => { throw Error("ENOSPC"); });
   await log.append([row(2)]);
   assert.deepEqual(await log.page(0, 50, undefined, true), [row(1)]);
   assert.equal(log.time(2, new Set()), undefined);
-  Object.assign(file, original);
+  write.mock.restore();
   await log.append([row(3)]);
   assert.deepEqual(await log.page(0, 50, undefined, true), [row(1), row(2), row(3)]);
   assert.equal(log.failed, false);
 });
 
 test("a read fault preserves corrected evidence without restoring full coverage on append", async t => {
-  const { path } = await fixture(t);
+  const path = join(await tempDir(t), "live-transcript.jsonl");
   let file;
   const log = createTranscript(async () => file = await open(path + ".log", "w+"));
   t.after(() => log.close());
   const row = seq => ({ seq, segment: 1, line: seq, text: "original", native: "{}", elapsedMs: seq });
   await log.append(Array.from({ length: 501 }, (_, i) => row(i + 1)));
   assert.ok(await log.correct(1, "corrected"));
-  const read = file.read;
-  file.read = async () => { throw Error("EIO"); };
+  const read = t.mock.method(file, "read", async () => { throw Error("EIO"); });
   assert.deepEqual(await log.page(0, 1, undefined, true), []);
-  file.read = read;
+  read.mock.restore();
   await log.append([row(502)]);
   assert.equal(log.failed, true);
   assert.equal(log.availableFrom, 3);

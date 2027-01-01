@@ -241,9 +241,15 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
     return entries;
   }
 
-  async function readEntries(botId: string) {
-    const entries = await readJson<Memory[] | undefined>(memoriesFile(botId), undefined);
-    return entries === undefined ? migrateLegacy(botId) : entries;
+  function withEntries<T>(botId: string, work: (entries: Memory[]) => T | Promise<T>) {
+    return queueFor(botId)(async () => {
+      const entries = await readJson<Memory[] | undefined>(memoriesFile(botId), undefined);
+      return work(entries === undefined ? await migrateLegacy(botId) : entries);
+    });
+  }
+
+  function withCache<T>(botId: string, work: (entries: Memory[], cache: MemoryCache) => T) {
+    return withEntries(botId, async entries => work(entries, await ensureCache(botId, entries)));
   }
 
   async function saveEntries(botId: string, entries: Memory[]) {
@@ -363,8 +369,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       query?: string;
       pinnedOnly?: boolean;
       includeArchived?: boolean;
-    }) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
+    }) => withEntries(botId, entries => {
       const q = options?.query?.trim().toLowerCase();
       return entries.filter((entry) => {
         if (!options?.includeArchived && entry.archived) return false;
@@ -381,9 +386,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       });
     }),
 
-    ls: (botId: string, options?: z.infer<typeof memLsInput>) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
-      const cache = await ensureCache(botId, entries);
+    ls: (botId: string, options?: z.infer<typeof memLsInput>) => withCache(botId, (entries, cache) => {
       const filtered = entries.filter((entry) => options?.includeArchived ? true : isActive(entry));
       if (options?.category) {
         const items = sortActive(filtered.filter((entry) => entry.category === options.category));
@@ -404,18 +407,14 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       };
     }),
 
-    extractionContext: (botId: string, query: string) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
-      const cache = await ensureCache(botId, entries);
+    extractionContext: (botId: string, query: string) => withCache(botId, (entries, cache) => {
       return scoreSearch(entries, cache, { query }).slice(0, 5).map(
         ({ entry: { id, category, l0, l1, l2, tags, revision } }) =>
           ({ targetId: id, category, l0, l1, l2: l2.length <= 2000 ? l2 : undefined, tags, revision }),
       );
     }),
 
-    search: (botId: string, input: z.infer<typeof memSearchInput>) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
-      const cache = await ensureCache(botId, entries);
+    search: (botId: string, input: z.infer<typeof memSearchInput>) => withCache(botId, (entries, cache) => {
       const matches = scoreSearch(entries, cache, input).slice(0, input.limit ?? 8);
       return {
         results: matches.map(({ entry: { id, uri, category, l0, l1, tags, entities, importance, pinned, revision, updatedAt }, score }) => ({
@@ -424,9 +423,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       };
     }),
 
-    overview: (botId: string, input: z.infer<typeof memOverviewInput>) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
-      const cache = await ensureCache(botId, entries);
+    overview: (botId: string, input: z.infer<typeof memOverviewInput>) => withCache(botId, (entries, cache) => {
       const active = entries.filter((entry) => isActive(entry));
       let selected: Memory[];
       if (input.targets?.length) {
@@ -446,8 +443,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       };
     }),
 
-    read: (botId: string, input: z.infer<typeof memReadInput>) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
+    read: (botId: string, input: z.infer<typeof memReadInput>) => withEntries(botId, async entries => {
       const index = targetIndex(entries, input.target);
       const entry = entries[index];
       entry.lastAccessedAt = new Date().toISOString();
@@ -456,8 +452,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       return { entry: input.includeHistory ? entry : { ...entry, history: [] } };
     }),
 
-    upsert: (botId: string, input: z.infer<typeof memUpsertInput>, by: MemoryAuthor = "user"): Promise<UpsertResult> => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
+    upsert: (botId: string, input: z.infer<typeof memUpsertInput>, by: MemoryAuthor = "user"): Promise<UpsertResult> => withEntries(botId, async entries => {
       const now = new Date().toISOString();
       const mode = input.mode ?? "auto";
       const source: "bot" | "user" = by === "user" ? "user" : "bot";
@@ -533,8 +528,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
     }),
 
     forget: (botId: string, input: z.infer<typeof memForgetInput>, by: MemoryAuthor = "user") =>
-      queueFor(botId)(async () => {
-        const entries = await readEntries(botId);
+      withEntries(botId, async entries => {
         const index = targetIndex(entries, input.target);
         checkRevision(entries[index], input.revision);
         if (input.permanent) {
@@ -547,8 +541,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       }),
 
     restore: (botId: string, input: { id: string; revision: number; reason?: string }, by: MemoryAuthor = "user") =>
-      queueFor(botId)(async () => {
-        const entries = await readEntries(botId);
+      withEntries(botId, async entries => {
         const index = entries.findIndex((item) => item.id === input.id);
         if (index === -1) throw new Error("MEMORY_NOT_FOUND");
         checkRevision(entries[index], input.revision);
@@ -560,8 +553,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
       return { reset: true };
     }),
 
-    buildPromptContext: (botId: string, maxChars = 1800) => queueFor(botId)(async () => {
-      const entries = await readEntries(botId);
+    buildPromptContext: (botId: string, maxChars = 1800) => withEntries(botId, async entries => {
       const active = entries.filter((entry) => isActive(entry));
       if (!active.length) return "";
       const cache = await ensureCache(botId, entries);
@@ -577,7 +569,7 @@ export function createMemoryStore(root: string, legacyStore?: StoreReader) {
         if (summary.count > 0) catalogEntries.push(`- ${category} (${summary.count}): ${summary.l0}`);
       }
       const catalogLines = catalogEntries.length
-        ? ["Memory catalog (L0 index — use bot_mem_ls / bot_mem_search / bot_mem_overview / bot_mem_read to expand L1/L2 on demand):", ...catalogEntries]
+        ? ["Memory catalog (L0 index — expand via bot_query op=bot_mem_read):", ...catalogEntries]
         : [];
 
       if (!coreLines.length && !catalogLines.length) return "";

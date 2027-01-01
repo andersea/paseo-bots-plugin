@@ -53,7 +53,7 @@ const defaultChangedCode = "MAIL_DEFAULT_CHANGED";
 
 export function createMailSend(root: string, connections: MailConnections,
   active: (value: Pick<Delivery, "botId" | "scope" | "reviewAgentId">) => Promise<boolean>, signal: AbortSignal,
-  defaultChanged: (value: DefaultSnapshot) => Promise<boolean> = async () => false) {
+  defaultChanged: (value: DefaultSnapshot) => Promise<boolean> = async () => false, wake?: () => void) {
   const file = join(root, "mail", "delivery.json");
   const directory = join(root, "mail", "outbox");
   const copyPath = (value: Delivery) => join(directory, value.operationId);
@@ -97,6 +97,10 @@ export function createMailSend(root: string, connections: MailConnections,
   const process = createSerialQueue();
   const publish = createKeyedSerialQueue<string>();
   const { read, mutate } = createJsonStore<State>(file, () => ({ actions: {}, deliveries: [] }));
+  function schedule(delivery: MailDelivery | undefined) {
+    if (delivery?.status === "queued" || delivery?.attachments?.length) wake?.();
+    return delivery;
+  }
   const reviewAction = ({ chat: "sendChat", schedule: "sendSchedule", event: "sendEvent" } as const) satisfies Record<SendScope["kind"], MailReviewAction>;
   async function account(botId: string, id: string) {
     const connection = await connections.require(botId, id, "send");
@@ -233,18 +237,25 @@ export function createMailSend(root: string, connections: MailConnections,
       return true;
     });
     if (status !== "queued" && status !== "awaiting_confirmation") await discard(value);
+    return retryAt;
   }
 
   async function tick() {
     await recovered;
     return process(async () => {
       const deliveries = (await read()).deliveries;
-      for (const value of deliveries) {
-        if (value.status === "awaiting_confirmation" && value.files && expired(value)) await preview(value);
-      }
-      const pending = deliveries.filter(({ status, retryAt }) => status === "queued" && (!retryAt || retryAt <= Date.now()));
-      for (const item of pending) {
+      let next = Infinity;
+      for (const item of deliveries) {
         if (signal.aborted) return;
+        if (item.status === "awaiting_confirmation" && item.files && item.expiresAt !== undefined) {
+          if (expired(item)) await preview(item);
+          else next = Math.min(next, item.expiresAt);
+        }
+        if (item.status !== "queued") continue;
+        if (item.retryAt && item.retryAt > Date.now()) {
+          next = Math.min(next, item.retryAt);
+          continue;
+        }
         const operation = await mutate((state) => {
           const entry = state.deliveries.find(({ operationId }) => item.operationId === operationId);
           if (entry?.status !== "queued") return;
@@ -252,8 +263,9 @@ export function createMailSend(root: string, connections: MailConnections,
           entry.attempts = (entry.attempts ?? 0) + 1;
           return entry;
         });
-        if (operation) await submit(operation);
+        if (operation) next = Math.min(next, await submit(operation) ?? Infinity);
       }
+      if (Number.isFinite(next)) return Math.max(1, next - Date.now());
     });
   }
 
@@ -331,7 +343,7 @@ export function createMailSend(root: string, connections: MailConnections,
         }
         state.deliveries.push(value);
         return visible(value);
-      }).catch(async error => {
+      }).then(schedule).catch(async error => {
         if (staged) await discard(staged);
         throw error;
       });
@@ -371,7 +383,7 @@ export function createMailSend(root: string, connections: MailConnections,
         if (await invalid(value)) return invalidate(value);
         Object.assign(value, selected);
         return visible(value);
-      });
+      }).then(schedule);
     },
     async resolve(botId: string, agentId: string, id: string, confirm: boolean, revision?: string) {
       await recovered;
@@ -394,7 +406,7 @@ export function createMailSend(root: string, connections: MailConnections,
         value.status = confirm ? "queued" : "cancelled";
         if (!confirm) { value.errorCode = "MAIL_DRAFT_CANCELLED"; await discard(value); }
         return visible(value);
-      });
+      }).then(schedule);
     },
     async result(botId: string, agentId: string) {
       await recovered;

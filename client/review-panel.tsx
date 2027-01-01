@@ -303,7 +303,7 @@ function TaskChangeContent({ draft, theme, t }: { draft: TaskChangeReview; theme
   </>;
 }
 
-function CreationSkill({ skill, theme, t }: { skill: NewBotSkill; theme: Theme; t: TextFor }) {
+function CreationSkill({ skill, theme }: { skill: NewBotSkill; theme: Theme }) {
   return <Disclosure theme={theme} icon="FileText" title={skill.id}>
     {!!skill.description && <ModalText theme={theme}>{skill.description}</ModalText>}
     <ModalText theme={theme}>{skill.body}</ModalText>
@@ -488,7 +488,7 @@ export function ReviewPanel({ draft, theme, t, error, changed, loading, disabled
         {!created && !!skills?.length && <Disclosure theme={theme} icon="BookOpen" title={t("reviewPrivateSkills")}
           summary={t("reviewSkillCount", { count: skills.length })} expanded={skillsExpanded}
           onToggle={() => { if (!skillsExpanded) onExpand(); setSkillsExpanded(!skillsExpanded); }}>
-          {skills.map((skill) => <CreationSkill key={skill.id} {...{ skill, theme, t }} />)}
+          {skills.map((skill) => <CreationSkill key={skill.id} {...{ skill, theme }} />)}
         </Disclosure>}
         {!created && !!packagedSkills?.length && <Field theme={theme} label={t("reviewPrivateSkills")}>
           {packagedSkills.map(({ id, enabled }) => <View key={id} style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 8 }}>

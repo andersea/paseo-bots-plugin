@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
-import { createEventTasks } from "../server/event-tasks.ts";
 import { startEventReceiver } from "../server/event-receiver.ts";
-import { createEventWorker } from "../server/event-worker.ts";
 import { readEventResultText } from "../server/event-results.ts";
+import { createEventTasks } from "../server/event-tasks.ts";
+import { createEventWorker } from "../server/event-worker.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 const agent = { provider: "codex", model: "demo", modeId: "read-only" };
 const prompt = "Report the pending work";
@@ -16,8 +14,7 @@ const webhook = { source: "webhook", event: "request" };
 const paseo = { source: "paseo", event: "turn_finished" };
 const create = (tasks, botId, trigger) => tasks.change(botId, { action: "create_event_task", task: { trigger, agent, prompt } });
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), "bot-events-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   return { root, tasks: createEventTasks(root) };
 }
 
@@ -52,7 +49,12 @@ test("GitHub authenticates raw bytes, matches repository and event, and persists
 });
 
 test("Webhook requests deduplicate concurrently and pause discards unclaimed runs", async (t) => {
-  const { root, tasks } = await fixture(t);
+  const root = await tempDir(t);
+  const deliveries = [];
+  const tasks = createEventTasks(root, undefined, {
+    inbox: () => assert.fail("Webhooks do not require mailbox synchronization"),
+    events: () => deliveries.push(tasks.pending()),
+  });
   const task = await create(tasks, "a", webhook);
   const receiver = await startEventReceiver(root, tasks, () => {});
   t.after(receiver.close);
@@ -61,6 +63,8 @@ test("Webhook requests deduplicate concurrently and pause discards unclaimed run
   assert.equal((await fetch(url)).status, 405);
   assert.equal((await send("1", "wrong")).status, 401);
   assert.deepEqual((await Promise.all([send("1"), send("1")])).map(({ status }) => status).sort(), [202, 204]);
+  assert.equal(deliveries.length, 1);
+  assert.equal((await deliveries[0])[0].taskId, task.id);
   await assert.rejects(tasks.change("b", { action: "pause_event_task", id: task.id, revision: 1 }), /TASK_NOT_FOUND/);
   const paused = await tasks.change("a", { action: "pause_event_task", id: task.id, revision: 1 });
   assert.deepEqual(await tasks.pending(), []);
@@ -69,6 +73,8 @@ test("Webhook requests deduplicate concurrently and pause discards unclaimed run
   await tasks.change("a", { action: "resume_event_task", id: task.id, revision: paused.revision });
   assert.equal((await send("1")).status, 204);
   assert.equal((await send("2")).status, 202);
+  assert.equal(deliveries.length, 2);
+  assert.equal((await deliveries[1]).length, 1);
 });
 
 test("resuming with a new mail cursor replaces the one saved before the pause", async (t) => {
@@ -80,6 +86,22 @@ test("resuming with a new mail cursor replaces the one saved before the pause", 
   await tasks.change("a", { action: "resume_event_task", id: task.id, revision: paused.revision }, undefined, cursor(90));
   const [subscription] = await tasks.mailSubscriptions();
   assert.deepEqual(subscription.mailCursor, cursor(90));
+});
+
+test("mailbox usage follows Bot order and includes paused tasks without double-counting a shared sender", async t => {
+  const { tasks } = await fixture(t);
+  const mail = { source: "email", connectionId: "inbox", folder: "INBOX" };
+  const paused = await create(tasks, "b", { ...mail, forward: { connectionId: "inbox" } });
+  await tasks.change("b", { action: "pause_event_task", id: paused.id, revision: paused.revision });
+  await create(tasks, "removed", mail);
+  await create(tasks, "a", paseo);
+  await tasks.importPaused("a", [{ agent, prompt: "Review\nPrivate details", trigger: { ...mail, forward: { connectionId: "out" } } }]);
+  assert.deepEqual(await tasks.mailUsage(["a", "b"]), [
+    { botId: "a", connectionId: "inbox", name: "Review" },
+    { botId: "a", connectionId: "out", name: "Review" },
+    { botId: "b", connectionId: "inbox", name: prompt },
+  ]);
+  assert.deepEqual(await tasks.mailUsage([]), []);
 });
 
 test("one-off dispatch survives restart and launches exactly once without a parent or a saved trigger", async (t) => {

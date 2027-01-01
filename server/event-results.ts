@@ -1,5 +1,6 @@
 import type { PaseoAgentTimelineHandle } from "@getpaseo/client";
 import type { EventRun } from "./event-tasks.ts";
+import { timelinePages } from "./timeline.ts";
 import { readScheduleReportText } from "./schedule-reports.ts";
 
 type Timeline = Pick<PaseoAgentTimelineHandle, "refetch">;
@@ -9,24 +10,19 @@ export function eventRunWasRecentlyUpdated(run: EventRun, updatedAt?: string | n
 }
 
 export async function findEventRunTurn(timeline: Timeline, messageId: string) {
-  const options = { limit: 1, wholeTurns: true, projection: "canonical" } as const;
-  let page = await timeline.refetch({ ...options, direction: "tail" });
-  const agent = page.agent;
+  let tail;
   let newerTurn = false;
-  for (;;) {
-    if (page.error) throw new Error(page.error);
-    if (page.reset && page.direction === "before") throw new Error("The event run timeline changed while reading its turn");
+  for await (const page of timelinePages(timeline, { limit: 1, wholeTurns: true })) {
+    tail ??= page;
     const prompt = page.entries.find(({ item, turnId }) => turnId && item.type === "user_message" &&
       (item.clientMessageId === messageId || item.messageId === messageId));
     if (prompt?.turnId) {
       const entries = page.entries.filter(({ turnId, seqStart }) => turnId === prompt.turnId && seqStart >= prompt.seqStart);
       const isLatest = !newerTurn && !page.entries.some(({ turnId, seqStart, item }) =>
         seqStart > prompt.seqStart && (turnId !== undefined && turnId !== prompt.turnId || item.type === "user_message"));
-      return { id: prompt.turnId, entries, isLatest, agent };
+      return { id: prompt.turnId, entries, isLatest, agent: tail.agent };
     }
     newerTurn ||= page.entries.some(({ turnId, item }) => turnId !== undefined || item.type === "user_message");
-    if (!page.hasOlder || !page.startCursor) return;
-    page = await timeline.refetch({ ...options, direction: "before", cursor: page.startCursor });
   }
 }
 

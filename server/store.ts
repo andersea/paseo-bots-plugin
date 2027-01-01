@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { renderAvatar, validateAvatar } from "./avatar.ts";
 import type { AvatarChange, AvatarFile, LibraryAvatar } from "../shared/avatar.ts";
-import { mkdir, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { defaultBotColor, type Bot, type Profile } from "../shared/bots.ts";
 import type { McpConfig } from "../shared/private-mcp.ts";
@@ -114,17 +114,15 @@ export function createStore(root: string, seedOnRead = true, directory = async (
     await save(bots, signal);
   }
   const save = (bots: StoredAssistant[], signal?: AbortSignal) => writeJson(file, bots, { indent: 2, signal });
-  async function readSaved(): Promise<StoredAssistant[] | null> {
+  async function readSaved(seedDefault?: boolean): Promise<StoredAssistant[] | null> {
     const stored = await readJson<(Omit<StoredAssistant, "portrait"> & { portrait: StoredPortrait })[] | undefined>(file, undefined);
-    return stored === undefined ? null : stored.map((bot) => ({ ...bot, portrait: currentPortrait(bot.portrait), memoryEnabled: bot.memoryEnabled ?? true }));
-  }
-  async function read(): Promise<StoredAssistant[]> {
-    const saved = await readSaved();
-    if (saved || !seedOnRead) return saved ?? [];
-    const bots = defaultBots();
+    if (stored !== undefined) return stored.map((bot) => ({ ...bot, portrait: currentPortrait(bot.portrait), memoryEnabled: bot.memoryEnabled ?? true }));
+    if (seedDefault === undefined) return null;
+    const bots = seedDefault ? defaultBots() : [];
     await save(bots);
     return bots;
   }
+  const read = async () => await readSaved(seedOnRead || undefined) ?? [];
   function find(bots: StoredAssistant[], id: string) {
     const bot = bots.find((item) => item.id === id);
     if (!bot) throw new Error("ASSISTANT_NOT_FOUND");
@@ -132,34 +130,36 @@ export function createStore(root: string, seedOnRead = true, directory = async (
   }
   const workspace = (id: string) => join(root, "bots", id, "workspace");
   const chatCreation = (id: string) => join(root, "bots", id, "chat-creation.json");
+  function withBots<T>(work: (bots: StoredAssistant[]) => Promise<T> | T) {
+    return serialized(async () => work(await read()));
+  }
   function mutate<T>(work: (bots: StoredAssistant[]) => Promise<T> | T) {
-    return serialized(async () => {
-      const bots = await read();
+    return withBots(async bots => {
       const result = await work(bots);
       if (result !== false) await save(bots);
       return result;
     });
   }
   return {
-    snapshot: () => serialized(async () => (await readSaved())?.map(publicAssistant) ?? null),
-    initialize: (seedDefault: boolean) => serialized(async () => {
-      if (await readSaved()) return;
-      await save(seedDefault ? defaultBots() : []);
+    snapshot: (seedDefault?: boolean) => serialized(async () => (await readSaved(seedDefault))?.map(publicAssistant) ?? null),
+    list: () => withBots(bots => bots.map(publicAssistant)),
+    lookup: (id: string) => withBots(bots => {
+      const bot = bots.find(item => item.id === id);
+      return bot && publicAssistant(bot);
     }),
-    list: () => serialized(async () => (await read()).map(publicAssistant)),
-    get: (id: string) => serialized(async () => publicAssistant(find(await read(), id))),
+    get: (id: string) => withBots(bots => publicAssistant(find(bots, id))),
     listAvatars: () => serialized(library),
     uploadAvatar: (file: AvatarFile) => serialized(() => uploadAvatar(file)),
     avatarSource: (source: string, tint?: string) => serialized(async () => {
       await sourceEntry(source);
       return artwork(source, tint);
     }),
-    readAvatar: (id: string, revision: string, original = false) => serialized(async () => {
-      const { avatar } = find(await read(), id);
+    readAvatar: (id: string, revision: string, original = false) => withBots(bots => {
+      const { avatar } = find(bots, id);
       if (avatar?.revision !== revision) throw new Error("AVATAR_CONFLICT");
       return artwork(avatar.source ?? revision, original ? undefined : avatar.tint);
     }),
-    readMcp: (id: string) => serialized(async () => find(await read(), id).privateMcp ?? { revision: 0, servers: [] }),
+    readMcp: (id: string) => withBots(bots => find(bots, id).privateMcp ?? { revision: 0, servers: [] }),
     writeMcp: (id: string, revision: number, config: McpConfig) => mutate((bots) => {
       const bot = find(bots, id);
       if ((bot.privateMcp?.revision ?? 0) !== revision) throw new Error("MCP_CONFLICT");
@@ -190,8 +190,7 @@ export function createStore(root: string, seedOnRead = true, directory = async (
       }
       return publicAssistant(bot);
     }),
-    update: (id: string, profile: Partial<Profile> & { memoryEnabled?: boolean }, avatar?: AvatarChange) => serialized(async () => {
-      const bots = await read();
+    update: (id: string, profile: Partial<Profile> & { memoryEnabled?: boolean }, avatar?: AvatarChange) => withBots(async bots => {
       const bot = find(bots, id);
       const { defaultMailboxId, ...changes } = profile;
       if (defaultMailboxId !== undefined && (bot.defaultMailboxId ?? null) !== defaultMailboxId) {
@@ -214,12 +213,10 @@ export function createStore(root: string, seedOnRead = true, directory = async (
       delete bot.archivedTasks;
       return publicAssistant(bot);
     }),
-    remove: (id: string) => serialized(async () => {
-      const bots = await read();
+    remove: (id: string) => mutate(async bots => {
       const bot = find(bots, id);
       if (bot.avatar) await library();
       bots.splice(bots.indexOf(bot), 1);
-      await save(bots);
       return publicAssistant(bot);
     }),
     bind: (id: string, agentId: string, verified = true, workspaceId?: string) => mutate((bots) => {

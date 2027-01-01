@@ -1,42 +1,27 @@
-import { z } from "zod";
-import { Client, StreamableHTTPClientTransport, StreamableHTTPError, AjvJsonSchemaValidator } from "#server-dependencies";
-import type { ConnectDefinition } from "../shared/connect.ts";
-import { authorizeRemote, connectFetch, refreshRemote } from "./connect-oauth.ts";
-import { ConnectError, type ConnectArgs, type ConnectCredential, type ConnectProvider, type ProviderContext } from "./connect-provider.ts";
+import { mcpSdk } from "#server-dependencies";
+import type { Client, StdioClientTransport, StreamableHTTPClientTransport } from "./mcp-sdk.ts";
+import { ConnectError, type ConnectArgs } from "./connect-provider.ts";
 
-function remote(app: ConnectDefinition) {
-  if (app.provider !== "remote-mcp") throw new ConnectError("failed");
-  return app;
-}
+export type McpOperation<T> = (client: Client, signal: AbortSignal) => Promise<T>;
 
-function oauth(credential: ConnectCredential) {
-  if (credential.kind !== "oauth") throw new ConnectError("reauthorize");
-  return credential;
-}
-
-async function session<T>(app: ConnectDefinition, raw: ConnectCredential, { signal }: ProviderContext, use: (client: Client) => Promise<T>) {
-  const credential = oauth(raw);
-  return withConnectMcp(remote(app).endpoint, { Authorization: "Bearer " + credential.accessToken }, signal, use);
-}
-
-export async function withConnectMcp<T>(url: string, headers: Record<string, string>, signal: AbortSignal,
-  use: (client: Client) => Promise<T>, fetcher = connectFetch, elicitation = false) {
-  const transport = new StreamableHTTPClientTransport(new URL(url), {
-    fetch: (url, init) => fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
-    requestInit: { redirect: "error", headers },
-  });
+export async function withMcp<T>(transport: StdioClientTransport | StreamableHTTPClientTransport,
+  signal: AbortSignal, use: McpOperation<T>, elicitation = false) {
+  const { Client, StreamableHTTPClientTransport, StreamableHTTPError } = mcpSdk();
+  const http = transport instanceof StreamableHTTPClientTransport;
   const client = new Client({ name: "Paseo Bots", version: "1.0.0" },
     elicitation ? { capabilities: { elicitation: { form: {} } } } : undefined);
   try {
-    await client.connect(transport, { signal, timeout: 25_000 });
-    return await use(client);
+    await client.connect(transport, { signal, timeout: http ? 25_000 : 15_000 });
+    return await use(client, signal);
   } catch (error) {
-    if (error instanceof StreamableHTTPError && error.code === 401) throw new ConnectError("reauthorize");
-    if (error instanceof StreamableHTTPError && error.code === 403) throw new ConnectError("permission");
-    if (error instanceof StreamableHTTPError && error.code === 407) throw new ConnectError("proxy_failed");
+    if (http && error instanceof StreamableHTTPError) {
+      if (error.code === 401) throw new ConnectError("reauthorize");
+      if (error.code === 403) throw new ConnectError("permission");
+      if (error.code === 407) throw new ConnectError("proxy_failed");
+    }
     throw error;
   } finally {
-    if (!signal.aborted) await transport.terminateSession().catch(() => undefined);
+    if (http && !signal.aborted) await transport.terminateSession().catch(() => undefined);
     await client.close();
   }
 }
@@ -58,49 +43,10 @@ export async function discover(client: Client, signal: AbortSignal) {
 export async function prepareTool(client: Client, name: string, signal: AbortSignal) {
   const tool = (await discover(client, signal)).find(({ name: candidate }) => candidate === name);
   if (!tool) throw new Error("CONNECT_TOOL_DENIED");
+  const { AjvJsonSchemaValidator } = mcpSdk();
   const validator = new AjvJsonSchemaValidator().getValidator(tool.inputSchema);
   return (args: ConnectArgs) => {
     if (!validator(args).valid) throw new Error("CONNECT_INVALID_ARGUMENTS");
     return client.callTool({ name, arguments: args }, undefined, { signal, timeout: 25_000 });
   };
 }
-
-export async function callDiscoveredTool(client: Client, name: string, args: ConnectArgs, signal: AbortSignal) {
-  const call = await prepareTool(client, name, signal);
-  return call(args);
-}
-
-export const remoteMcpProvider: ConnectProvider = {
-  async inspect() { return "ready"; },
-  authorize(app, context) {
-    return authorizeRemote(remote(app), context, async (credential) => {
-      if (!("identityTool" in app)) return;
-      return session(app, credential, context, async (client) => {
-        const tool = (await discover(client, context.signal)).find(({ name }) => name === app.identityTool);
-        if (!tool) return;
-        const result = await client.callTool({ name: tool.name, arguments: {} }, undefined, { signal: context.signal, timeout: 10_000 });
-        if (result.isError) return;
-        const first = Array.isArray(result.content) ? result.content[0] : undefined;
-        const raw: unknown = result.structuredContent ?? (first?.type === "text" ? JSON.parse(first.text) : undefined);
-        const info = z.object({ workspace: z.object({ name: z.string().max(300) }),
-          user: z.object({ name: z.string().max(300), email: z.email().optional() }) }).safeParse(raw);
-        if (!info.success) return;
-        return info.data.user.email || info.data.user.name || info.data.workspace.name;
-      }).catch(() => undefined);
-    });
-  },
-  refresh: (app, credential, { signal }) => refreshRemote(remote(app), oauth(credential), signal),
-  tools: (app, credential, context) => session(app, credential, context, (client) => discover(client, context.signal)),
-  read(app, credential, name, args, context) {
-    return session(app, credential, context, async (client) => {
-      const result = await callDiscoveredTool(client, name, args, context.signal);
-      if (result.isError) {
-        const diagnostic = JSON.stringify(result);
-        if (/unauthenticated|invalid_token|expired token/i.test(diagnostic)) throw new ConnectError("reauthorize");
-        if (/permission.denied|insufficient.scope|access denied/i.test(diagnostic)) throw new ConnectError("permission");
-        throw new ConnectError("failed");
-      }
-      return { content: result.content, structuredContent: result.structuredContent };
-    });
-  },
-};

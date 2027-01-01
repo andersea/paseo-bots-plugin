@@ -115,25 +115,27 @@ async function connectedCli(credential: ConnectCredential, signal: AbortSignal) 
   return session;
 }
 
+const allowsTool = (name: string) => name === larkTool || name === larkSearch;
 export const larkCliProvider: ConnectProvider = {
-  async inspect(_app, { signal }) {
+  allowsTool,
+  async inspect({ signal }) {
     return await executable(larkEnvironment(), signal) ? "ready" : "install_required";
   },
   async readSession({ signal }) {
     return (await cliSession(signal))?.credential ?? "install_required";
   },
-  async tools(_app, credential, { signal }) {
+  async tools(credential, { signal }) {
     await connectedCli(credential, signal);
     return [larkSearchTool, larkReadTool];
   },
-  async read(_app, credential, name, args, { signal }) {
+  async read(credential, name, args, { signal }) {
+    if (!allowsTool(name)) throw new Error("CONNECT_TOOL_DENIED");
     const { path, env, credential: { identity } } = await connectedCli(credential, signal);
     if (name === larkSearch) {
       const { query } = z.strictObject({ query: z.string().trim().min(1).max(500) }).parse(args);
       return run(path, [identity === "bot" ? "drive" : "docs", "+search", "--as", identity, "--query=" + query,
         "--page-size", "15", "--json"], env, signal, 30_000);
     }
-    if (name !== larkTool) throw new Error("CONNECT_TOOL_DENIED");
     const { url } = z.strictObject({ url: z.url() }).parse(args);
     const source = feishuDocumentLink(url);
     const data = await run(path, ["docs", "+fetch", "--as", identity, "--doc", source, "--doc-format", "markdown"], env, signal, 30_000);

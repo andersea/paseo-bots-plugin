@@ -12,7 +12,7 @@ import { useEventAgentChoice, useEventAgentOptions } from "./agent-options";
 import { EventAgentFields, EventTaskEditor, useEventTasks } from "./event-tasks";
 import { filterDescription, MailboxFields, mailboxLabel, MailFilterEditor, MailPreview, MailRow,
   MailConnectForm, NewMailboxForm, mailImpact, mailDeliveryLabel, useMail, useMailFilterEditor, useMailPreview } from "./mail-settings";
-import { ActionBar, Button, Disclosure, Field, FormCard, Muted, NoticeCard, Message, ModalDismiss, ModalLoading, ModalText, UiMetrics, useUiMetrics, wrapRow, type Theme } from "./ui";
+import { ActionBar, Button, Disclosure, Field, FormCard, Muted, NoticeCard, Message, ModalDismiss, ModalLoading, ModalText, UiMetrics, useUiMetrics, type Theme } from "./ui";
 
 type CardProps = PluginTimelineItemProps<z.infer<typeof mailCard>>;
 

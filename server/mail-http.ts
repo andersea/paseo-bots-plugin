@@ -1,4 +1,4 @@
-import { proxyHttpDispatcher } from "./http-proxy.ts";
+import { proxyFetch } from "./http-proxy.ts";
 
 type Request = { background: boolean; start(): void };
 const waiting: Request[] = [];
@@ -22,7 +22,7 @@ export function mailFetch(url: string | URL, init: RequestInit, lowPriority = fa
       active++;
       if (lowPriority) { background++; foregroundStreak = 0; }
       else foregroundStreak++;
-      void (async () => fetch(url, { ...init, dispatcher: proxyHttpDispatcher(url) } as RequestInit))()
+      void proxyFetch(url, init)
         .then(resolve, reject).finally(() => {
           active--;
           if (lowPriority) background--;

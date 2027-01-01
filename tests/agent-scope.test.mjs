@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { mkdir, readdir, readFile, rmdir, unlink, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { loadPlugin, pluginHost, registerPlugin, workerClock } from "./fixtures/agent-host.mjs";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { ToolSchema } from "@modelcontextprotocol/sdk/types.js";
-import { tools } from "./fixtures/agent-tools.mjs";
+import { operation as findTool, operations, tools } from "./fixtures/agent-tools.mjs";
 import { mockObsidianCli } from "./fixtures/obsidian-cli.mjs";
 import { mockSkillGit } from "./fixtures/skill-git.mjs";
 import { z } from "zod";
@@ -18,46 +17,25 @@ import { createStore } from "../server/store.ts";
 import { DELEGATION_BOT_KEY, DELEGATION_TASK_KEY } from "../shared/delegation.ts";
 
 test("only the Bot's bound or pending Agent receives its prompt and tools", async (t) => {
-  const home = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-scope-")));
-  const previousHome = process.env.PASEO_HOME;
-  process.env.PASEO_HOME = home;
-  t.after(async () => {
-    if (previousHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = previousHome;
-    await rm(home, { recursive: true, force: true });
-  });
-  const repo = new URL("../", import.meta.url).href;
-  const loader = registerHooks({ resolve(specifier, context, nextResolve) {
-    if (specifier === "@getpaseo/plugin/server" && context.parentURL?.startsWith(repo) && context.parentURL.endsWith(".ts")) {
-      return nextResolve(new URL("./fixtures/agent-tools.mjs", import.meta.url).href, context);
-    }
-    return nextResolve(context.parentURL?.startsWith(repo) && !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") && !extname(specifier) ? specifier + ".ts" : specifier, context);
-  } });
-  let contribute;
-  try {
-    ({ default: contribute } = await import("../index.server.ts"));
-  } finally {
-    loader.deregister();
-  }
-  const hooks = new Map();
+  const { home, start } = await pluginHost(t);
+  // Exercise discovery failure and retries without looking up the user's Paseo instance.
+  const path = process.env.PATH;
+  const windows = process.platform === "win32";
+  await writeFile(join(home, windows ? "paseo.cmd" : "paseo"),
+    windows ? "@echo {}\r\n" : "#!/bin/sh\necho {}\n", { mode: 0o700 });
+  process.env.PATH = home + delimiter + path;
+  t.after(() => { process.env.PATH = path; });
+  const { poll, sleep } = workerClock(t);
+  const { default: contribute } = await loadPlugin({ captureTools: true, sleep });
   let approvalValues = { approveSkillChanges: false, approveTaskChanges: true, autoExtractMemories: false };
   let approvalReady = true;
   let sharedSettings = {};
-  const handlers = new Map();
-  let assistantContract;
-  const startPlugin = (hooks, handlers) => contribute({
-    registerSettings: ({ id, schema }) => ({
-      read: async () => id === "global-context" ? { status: "ready", values: schema.parse(sharedSettings) }
-        : approvalReady ? { status: "ready", values: schema.parse(approvalValues) } : { status: "error" },
-    }),
-    addHook: (name, handler) => hooks.set(name, handler),
-    handle: (contract, handler) => {
-      if (contract.name === "assistants") assistantContract = contract;
-      handlers.set(contract.name, handler);
-    },
+  const registerSettings = ({ id, schema }) => ({
+    read: async () => id === "global-context" ? { status: "ready", values: schema.parse(sharedSettings) }
+      : approvalReady ? { status: "ready", values: schema.parse(approvalValues) } : { status: "error" },
   });
-  t.after(startPlugin(hooks, handlers));
+  const { hooks, handlers, contracts } = start(contribute, { registerSettings });
+  const assistantContract = contracts.get("assistants");
   await t.test("built-in tool inputs serialize as objects without root unions", (t) => {
     t.diagnostic(`Checked ${tools.length} built-in tools`);
     assert.ok(tools.some(({ name }) => name === "mailbox_manage"));
@@ -69,7 +47,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     }
     assert.deepEqual(failures, []);
   });
-  const root = join(home, "plugin-data", "personal-assistants", "bots");
+  const dataDir = join(home, "plugin-data", "personal-assistants");
+  const root = join(dataDir, "bots");
   const cwd = join(root, "primary", "workspace");
   const metadata = { "personal-assistants.bot-id": "primary" };
   const createBefore = hooks.get("agent.create.before");
@@ -78,26 +57,33 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
   const permissionAfter = hooks.get("agent.permission.after");
   const turnBefore = hooks.get("agent.turn.before");
   const turnAfter = hooks.get("agent.turn.after");
+  const complete = (agent, turnId, host = paseo) =>
+    turnAfter({ agent, turnId, outcome: { kind: "completed" } }, { paseo: host });
   const closeAfter = hooks.get("agent.close.after");
   const metadataUpdates = [];
-  const toolNames = (req) => req.tools.map(({ name }) => name).filter((name) => !name.startsWith("mail")).sort();
+  const toolNames = (req) => operations(req).filter(name => !/^(mail|meeting_)/.test(name)).sort();
+  const meetingRequest = { app: "minutes", action: "meeting_start", task: "Start a meeting" };
   const readers = ["bot_delegation_status", "bot_list"];
   const writers = [...readers, "bot_delegate", "bot_dispatch"].sort();
   function request(agentId, tags = metadata, overrides = {}) {
     return { agentId, cwd, workspaceId: "wks-1", metadata: tags, purpose: "interactive", labels: {}, tools: [], ...overrides };
   }
+  async function openChat(id, tags, options, host = paseo) {
+    const req = request(id, tags, options);
+    await open({ request: req }, { paseo: host });
+    return req;
+  }
   let opened;
   const reportEntries = [];
+  const latestCard = kind => reportEntries.findLast(({ item }) => item.kind === kind).item;
   const sentConnectQueries = [];
   let mcpTurnItem = { type: "user_message", text: "Please edit my MCP server." };
   const createdWorkspaces = [];
   const workspace = { id: "wks-1", agents: { async create({ agentId, metadata }) {
-    const extra = request("extra", metadata, { background: true });
-    await open({ request: extra }, { paseo });
+    const extra = await openChat("extra", metadata, { background: true });
     assert.deepEqual(toolNames(extra), ["bot_connect", ...readers].sort());
     assert.ok(!extra.appendSystemPrompt.join(" ").includes("a personal bot in Paseo"));
-    opened = request(agentId, metadata);
-    await open({ request: opened }, { paseo });
+    opened = await openChat(agentId, metadata);
     return { id: agentId, address: { serverId: "host" } };
   } } };
   const paseo = {
@@ -134,13 +120,22 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     },
   };
 
+  function sessionAgents(sessions) {
+    return {
+      list: async () => ({ entries: sessions.map(agent => ({ agent })) }),
+      ref: id => ({ ...paseo.agents.ref(id), address: { serverId: "self" },
+        refresh: async () => ({ agent: sessions.find(agent => agent.id === id) }) }),
+    };
+  }
+
   const rpc = handlers.get("assistants");
+  const firstBot = async () => (await rpc({ op: "list" }, { paseo })).bots[0];
   await t.test("defers the default Bot while an app-known host cannot be checked", async () => {
     assert.deepEqual((await rpc({ op: "list", knownHostIds: ["self", "home"] }, { paseo })).bots, []);
     assert.deepEqual(await rpc({ op: "list", local: true }, { paseo }), { bots: [], initialized: false });
   });
   await t.test("first load stays empty locally when a peer already has a custom Bot", async () => {
-    const cache = join(home, "plugin-data", "personal-assistants", "host-bots-cache.json");
+    const cache = join(dataDir, "host-bots-cache.json");
     await writeFile(cache, JSON.stringify({ home: { bots: [{ id: "d02a7fa1-59fa-4220-8026-fce8db520114", name: "Home research", primary: false }] } }));
     const peerPaseo = { ...paseo, hosts: { list: async () => ({
       self: { serverId: "self", label: "Self" }, hosts: [{ serverId: "home", label: "Home", status: "offline", enabled: true }],
@@ -149,11 +144,11 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.deepEqual((await rpc({ op: "list" }, { paseo: peerPaseo })).bots.map(({ name }) => name), ["Home research"]);
     assert.deepEqual((await rpc({ op: "list" }, { paseo })).bots, []);
     await unlink(cache);
-    await unlink(join(home, "plugin-data", "personal-assistants", "assistants.json"));
+    await unlink(join(dataDir, "assistants.json"));
   });
   await rpc({ op: "list" }, { paseo });
   await t.test("lists all Bots and omits only invalid stored delegation notes", async (t) => {
-    const file = join(root, "..", "assistants.json");
+    const file = join(dataDir, "assistants.json");
     const original = await readFile(file, "utf8");
     t.after(() => writeFile(file, original));
     const [primary] = JSON.parse(original);
@@ -188,7 +183,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const deletionPaseo = { ...paseo, agents: { ...paseo.agents, list: async () => ({ entries: [] }) } };
     assert.deepEqual(await rpc({ op: "delete", id: "primary" }, { paseo: deletionPaseo }), {});
     assert.deepEqual((await rpc({ op: "list", local: true }, { paseo: deletionPaseo })).bots, []);
-    await unlink(join(home, "plugin-data", "personal-assistants", "assistants.json"));
+    await unlink(join(dataDir, "assistants.json"));
   });
   await rpc({ op: "list" }, { paseo });
   await t.test("shortcut preparation checks the workspace or chat before returning the saved instruction", async () => {
@@ -226,8 +221,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const hubAgentId = "hub-demo";
     const launch = await createBefore({ request: { config: { provider: "codex", cwd }, metadata: {},
       env: { PASEO_HUB_CONFIG_JSON: "{}" }, workspaceId: workspace.id } });
-    const resumed = request(hubAgentId, launch.metadata);
-    await open({ request: resumed }, { paseo });
+    const resumed = await openChat(hubAgentId, launch.metadata);
     assert.deepEqual(toolNames(resumed), readers);
     assert.equal(resumed.appendSystemPrompt, undefined);
     const sameWorkspace = { ...paseo, agents: { ...paseo.agents, list: async () => ({ entries: [{ agent: {
@@ -238,21 +232,88 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.notEqual(agent.id, hubAgentId);
   });
   assert.deepEqual(createdWorkspaces, [{ kind: "directory", path: cwd, projectId: "project" }]);
-  assert.ok(opened.tools.some(({ name }) => name === "bot_mem_ls"));
-  assert.ok(!opened.tools.some(({ name }) => name === "bot_memory"));
+  await t.test("the host sees compact object tools and the backend rejects invalid or unauthorized operations", async () => {
+    const { tools, appendSystemPrompt } = opened;
+    assert.deepEqual(tools.map(t => t.name).sort(), ["bot_action", "bot_delegate", "bot_list", "bot_query"]);
+    assert.deepEqual(operations(opened).filter(name => name.startsWith("meeting_")).sort(),
+      ["meeting_publish", "meeting_read", "meeting_start", "meeting_status"]);
+    const exposed = tools.map(({ input, description }) => ({ description, input: z.toJSONSchema(input, { io: "input" }) }));
+    assert.ok(Buffer.byteLength(JSON.stringify([exposed, appendSystemPrompt])) < 8500);
+    const query = tools.find(t => t.name === "bot_query");
+    const action = tools.find(t => t.name === "bot_action");
+    const context = { agent: { id: opened.agentId, cwd, metadata, workspaceId: "wks-1" }, paseo };
+    const help = await query.execute({ op: "help", args: { op: "bot_export" } }, context);
+    assert.equal(help.structuredContent.tool, "bot_action");
+    assert.ok(help.structuredContent.input.properties.include);
+    const describe = async (op, action) => (await query.execute({ op: "help", args: { op, action } }, context)).structuredContent;
+    for (const op of operations(opened).filter(name => !["bot_list", "bot_delegate"].includes(name))) {
+      const detail = await describe(op);
+      assert.equal(detail.op, op);
+      for (const action of detail.actions ?? []) assert.ok(action && (await describe(op, action)).input, op);
+    }
+    const start = await describe("meeting_start");
+    assert.deepEqual(Object.keys(start.input.properties).sort(), ["environment", "mode", "task", "title"]);
+    assert.ok((await describe("bot_tasks")).actions.includes("save"));
+    const save = await describe("bot_tasks", "save");
+    assert.ok(save.input.properties.change.properties.cron);
+    assert.ok(!JSON.stringify(save.input).includes("prepare_mail_event"));
+    assert.equal(await describe("bot_tasks", "unknown"), undefined);
+    for (const op of ["bot_mem_forget", "mail_send", "meeting_start", "bot_connect", "constructor", "__proto__"]) {
+      assert.equal((await query.execute({ op, args: {} }, context)).isError, true, op);
+    }
+    assert.equal((await action.execute({ op: "bot_export", args: { botId: "other" } }, context)).isError, true);
+    assert.equal((await action.execute({ op: "team_dispatch" }, context)).isError, true);
+    assert.match((await action.execute({ op: "meeting_start", args: { action: "meeting_publish" } }, context)).text,
+      /INVALID_ARGUMENTS/);
+    const before = approvalValues;
+    try {
+      approvalValues = { ...before, meetings: false, chatMail: false };
+      for (const [op, args] of [["meeting_start", {}], ["bot_connect", meetingRequest], ["mail_send", {}],
+        ["bot_tasks", { change: { action: "prepare_mail_event" } }]]) {
+        assert.match((await action.execute({ op, args }, context)).text, /FEATURE_DISABLED/);
+      }
+      assert.match((await query.execute({ op: "mail_search", args: {} }, context)).text, /FEATURE_DISABLED/);
+    } finally { approvalValues = before; }
+    assert.equal((await describe("mail_send")).op, "mail_send");
+    assert.equal((await query.execute({ op: "bot_mem_ls" }, context)).isError, undefined);
+  });
+  assert.ok(findTool(opened, "bot_mem_ls"));
+  assert.ok(!findTool(opened, "bot_memory"));
 
-  await t.test("Bot package tools require the owning user chat in foreground and background", async () => {
+  async function boundChat(options) {
+    const ref = paseo.agents.ref(opened.agentId);
+    const agent = { ...(await ref.refresh()).agent, ...options };
+    const host = { ...paseo, agents: { ...paseo.agents, ref: () => ({ ...ref, refresh: async () => ({ agent }) }) } };
+    const req = await openChat(agent.id, metadata, options, host);
+    return { req, context: { agent, paseo: host, signal: new AbortController().signal } };
+  }
+
+  await t.test("settings and a bound background chat distinguish unavailable permission modes from an empty catalog", async () => {
+    const provider = "future-provider";
+    const { req, context } = await boundChat({ provider, background: true });
+    const settings = () => rpc({ op: "agent-options", id: "primary", modeProvider: provider }, context);
+    const chat = () => findTool(req, "bot_tasks").execute({ change: { action: "permission_modes" } }, context);
+    assert.deepEqual([(await settings()).error, (await chat()).text], ["BOT_AGENT_UNAVAILABLE", "TASK_AGENT_UNAVAILABLE"]);
+    const calls = [];
+    context.paseo.providers = { listModes: async (id, { cwd }) => {
+      calls.push([id, cwd]);
+      return { modes: [] };
+    } };
+    assert.deepEqual((await settings()).agentOptions, { modes: [] });
+    assert.deepEqual((await chat()).structuredContent, { provider, modes: [] });
+    assert.deepEqual(calls, [[provider, cwd], [provider, root]]);
+  });
+
+  await t.test("Bot transfers require the owning user chat and confirmation in foreground and background", async t => {
+    const link = "https://openbot.run/marketplace/agents/travel";
+    t.mock.method(globalThis, "fetch", async () => Response.json({ name: "Travel", description: "Plan trips", skills: [] }));
     for (const [provider, background] of [["claude", false], ["future-provider", true]]) {
-      const req = request(opened.agentId, metadata, { provider, background });
-      const ref = paseo.agents.ref(req.agentId);
-      const agent = { ...(await ref.refresh()).agent, provider, background };
-      const host = { ...paseo, agents: { ...paseo.agents, ref: () => ({ ...ref, refresh: async () => ({ agent }) }) } };
-      await open({ request: req }, { paseo: host });
-      const context = { agent, paseo: host, signal: new AbortController().signal };
-      const tool = (name) => req.tools.find((tool) => tool.name === name);
-      const save = tool("bot_export");
-      const load = tool("bot_import_file");
-      assert.ok(save && load && tool("bot_import"));
+      const { req, context } = await boundChat({ provider, background });
+      const { agent, paseo: host } = context;
+      const save = findTool(req, "bot_export");
+      const load = findTool(req, "bot_import_file");
+      const market = findTool(req, "bot_import");
+      assert.ok(save && load && market);
       assert.equal(save.input.safeParse({ include: [] }).success, false);
       assert.equal(save.input.safeParse({ include: ["memory", "other"] }).success, false);
       assert.equal(save.input.safeParse({ botId: "primary" }).success, false);
@@ -260,10 +321,12 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       const path = join(home, provider + ".bot");
       for (const override of [{ cwd: home }, { metadata: { [DELEGATION_TASK_KEY]: "fake" } }, { parentAgentId: "outside" }]) {
         assert.ok((await save.execute({ path }, { ...context, agent: { ...agent, ...override } })).isError);
+        assert.ok((await market.execute({ link }, { ...context, agent: { ...agent, ...override } })).isError);
       }
       const before = mcpTurnItem;
       mcpTurnItem = { type: "daemon_notification", text: "Heartbeat" };
       assert.ok((await save.execute({ path }, context)).isError);
+      assert.ok((await market.execute({ link }, context)).isError);
       mcpTurnItem = before;
       const saved = await save.execute({ path }, context);
       assert.equal(saved.structuredContent?.path, path, saved.text);
@@ -274,67 +337,67 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       const { drafts } = await review({ ...scope, op: "list" }, { paseo: host });
       assert.equal(drafts[0].after.name, "Travel");
       assert.equal((await review({ ...scope, op: "discard", id: drafts[0].id }, { paseo: host })).error, undefined);
+      const staged = await market.execute({ link }, context);
+      assert.ok(staged.structuredContent?.importRef, staged.text);
+      const created = await findTool(req, "bot_create").execute({
+        name: "Trip Planner", role: "Plan trips", delegationNote: "Compare routes.", importRef: staged.structuredContent.importRef,
+      }, context);
+      assert.equal(created.structuredContent?.status, "pending_user_confirmation", created.text);
+      const { drafts: pending } = await review({ ...scope, op: "list" }, { paseo: host });
+      assert.equal(pending[0].after.name, "Trip Planner");
+      await review({ ...scope, op: "discard", id: pending[0].id }, { paseo: host });
       assert.equal((await rpc({ op: "list", local: true }, { paseo })).bots.length, 1);
     }
   });
 
   await t.test("a bound background Bot can propose a meeting and open its confirmation card", async () => {
-    const req = request(opened.agentId, metadata, { background: true });
-    const ref = paseo.agents.ref(req.agentId);
-    const agent = { ...(await ref.refresh()).agent, background: true };
-    const host = { ...paseo, agents: { ...paseo.agents, ref: () => ({ ...ref, refresh: async () => ({ agent }) }) } };
-    await open({ request: req }, { paseo: host });
-    const tool = req.tools.find(({ name }) => name === "bot_connect");
-    const result = await tool.execute({ app: "minutes", action: "meeting_start", task: "Start a meeting" },
-      { agent, paseo: host, signal: new AbortController().signal });
+    const { req, context } = await boundChat({ background: true });
+    const { agent, paseo: host } = context;
+    const tool = findTool(req, "bot_connect");
+    const result = await tool.execute(meetingRequest, context);
     assert.ok(!result.isError, result.text);
-    await turnAfter({ agent, turnId: "meeting-proposal", outcome: { kind: "completed" } }, { paseo: host });
-    const card = reportEntries.findLast(({ item }) => item.kind === "bot-minutes-meeting").item;
+    await complete(agent, "meeting-proposal", host);
+    const card = latestCard("bot-minutes-meeting");
     const { meeting } = await handlers.get(card.kind)({ agentId: agent.id, id: card.data.id }, { paseo: host });
     assert.equal(meeting.state, "draft");
     for (const override of [{ projectRootPath: home }, { background: false }, { archivingAt: new Date().toISOString() }]) {
       const outside = { ...host, workspaces: { ref: () => ({
         refresh: async () => ({ id: workspace.id, workspaceDirectory: cwd, projectRootPath: root, background: true, ...override }),
       }) } };
-      const blocked = await tool.execute({ app: "minutes", action: "meeting_start", task: "Start a meeting" },
-        { agent, paseo: outside, signal: new AbortController().signal });
+      const blocked = await tool.execute(meetingRequest, { ...context, paseo: outside });
       assert.equal(blocked.isError, true, JSON.stringify(override));
       assert.deepEqual(await handlers.get(card.kind)({ agentId: agent.id, id: card.data.id }, { paseo: outside }), {});
     }
   });
 
   await t.test("Minutes follows Bot workspace membership independently of MCP access", async () => {
-    const req = request("background-helper", metadata, { background: true });
-    await open({ request: req }, { paseo });
+    const req = await openChat("background-helper", metadata, { background: true });
     assert.deepEqual(toolNames(req), ["bot_connect", ...readers].sort());
-    const tool = req.tools.find(({ name }) => name === "bot_connect");
+    const tool = findTool(req, "bot_connect");
     const agent = { id: req.agentId, cwd, workspaceId: workspace.id, background: true, metadata };
     const host = { ...paseo, agents: { ref: () => ({ refresh: async () => ({ agent }) }) } };
     const context = { agent, paseo: host, signal: new AbortController().signal };
-    const input = { app: "minutes", action: "meeting_start", task: "Start a meeting" };
-    assert.ok(!(await tool.execute(input, context)).isError);
+    assert.ok(!(await tool.execute(meetingRequest, context)).isError);
     agent.workspaceId = "unrelated-project";
-    assert.equal((await tool.execute(input, context)).isError, true);
+    assert.equal((await tool.execute(meetingRequest, context)).isError, true);
   });
 
   await t.test("Connect only admits Bot chats and resumes the same validated request once", async () => {
-    const ordinary = request("ordinary-connect", {}, { cwd: join(home, "project"), workspaceId: "project-workspace" });
-    await open({ request: ordinary }, { paseo });
-    assert.ok(!ordinary.tools.some(({ name }) => name === "bot_connect"));
-    const sameDirectory = request("ordinary-same-directory", {}, { workspaceId: "different-workspace" });
-    await open({ request: sameDirectory }, { paseo });
-    assert.ok(!sameDirectory.tools.some(({ name }) => name === "bot_connect"));
+    const ordinary = await openChat("ordinary-connect", {}, { cwd: join(home, "project"), workspaceId: "project-workspace" });
+    assert.ok(!findTool(ordinary, "bot_connect"));
+    const sameDirectory = await openChat("ordinary-same-directory", {}, { workspaceId: "different-workspace" });
+    assert.ok(!findTool(sameDirectory, "bot_connect"));
     const agent = (await paseo.agents.ref(opened.agentId).refresh()).agent;
-    const tool = opened.tools.find(({ name }) => name === "bot_connect");
+    const tool = findTool(opened, "bot_connect");
     assert.ok(tool);
     assert.equal(ToolSchema.safeParse({ name: tool.name, inputSchema: z.toJSONSchema(tool.input) }).success, true);
     const connectRpc = handlers.get("connect-apps");
     const task = "Summarize the sample project plan in Notion.";
     const context = { agent, paseo, signal: new AbortController().signal };
     await tool.execute({ action: "discover", app: "notion", task }, context);
-    await turnAfter({ agent, turnId: "connect-turn", outcome: { kind: "completed" } }, { paseo });
-    const card = reportEntries.findLast(({ item }) => item.kind === "bot-connect-app").item.data;
-    const directory = join(home, "plugin-data", "personal-assistants", "connect");
+    await complete(agent, "connect-turn");
+    const card = latestCard("bot-connect-app").data;
+    const directory = join(dataDir, "connect");
     const revision = randomUUID();
     await writeFile(join(directory, "notion.json"), JSON.stringify({ revision,
       credential: { kind: "oauth", account: "Example team", clientId: "sample", accessToken: "fixture" },
@@ -343,8 +406,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal((await connectRpc({ action: "status", app: "notion" }, { paseo })).state.kind, "connect");
     assert.equal((await connectRpc({ action: "list" }, { paseo })).states.notion, undefined);
     await tool.execute({ action: "discover", app: "composio", task: "Send the draft." }, context);
-    await turnAfter({ agent, turnId: "composio-turn", outcome: { kind: "completed" } }, { paseo });
-    const writeCard = reportEntries.findLast(({ item }) => item.kind === "bot-connect-app").item.data;
+    await complete(agent, "composio-turn");
+    const writeCard = latestCard("bot-connect-app").data;
     const historicalCardPath = join(directory, "chats", card.id + ".json");
     const historicalCard = JSON.parse(await readFile(historicalCardPath, "utf8"));
     await writeFile(historicalCardPath, JSON.stringify({ ...historicalCard, app: "notion" }));
@@ -372,20 +435,20 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
 
   await t.test("Obsidian connects in the owning chat and writes only after confirmation", async (t) => {
     const install = await mockObsidianCli(t);
-    const file = join(home, "plugin-data", "personal-assistants", "connect", "obsidian.json");
+    const file = join(dataDir, "connect", "obsidian.json");
     await writeFile(file, JSON.stringify({
       revision: randomUUID(), credential: { kind: "obsidian", account: "Obsidian", key: "old-secret" },
     }));
     const agent = (await paseo.agents.ref(opened.agentId).refresh()).agent;
     const context = { agent, paseo, signal: new AbortController().signal };
-    const tool = opened.tools.find(({ name }) => name === "bot_connect");
+    const tool = findTool(opened, "bot_connect");
     const rpc = (input) => handlers.get("connect-apps")(input, { paseo });
     const review = (input) => handlers.get("obsidian-review")(input, { paseo });
     const change = { operation: "create", path: "Demo.md", markdown: "# Demo" };
     const write = { action: "stage-write", app: "obsidian", task: "Create the sample note.", change };
     await tool.execute(write, context);
-    await turnAfter({ agent, turnId: "obsidian-connect", outcome: { kind: "completed" } }, { paseo });
-    const card = reportEntries.findLast(({ item }) => item.kind === "bot-connect-app").item.data;
+    await complete(agent, "obsidian-connect");
+    const card = latestCard("bot-connect-app").data;
     assert.equal(card.app, "obsidian");
     const connect = { action: "connect-obsidian", card: { ...card, agentId: agent.id } };
     assert.equal((await rpc({ ...connect, card: { ...connect.card, agentId: "another-chat" } })).error, "CONNECT_UNAVAILABLE");
@@ -412,8 +475,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
 
     async function stage(turnId) {
       assert.match((await tool.execute(write, context)).text, /awaiting confirmation/);
-      await turnAfter({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
-      const { id, change: proposed } = reportEntries.findLast(({ item }) => item.kind === "bot-obsidian-review").item.data;
+      await complete(agent, turnId);
+      const { id, change: proposed } = latestCard("bot-obsidian-review").data;
       assert.equal(proposed.vault, change.vault);
       return { id, agentId: agent.id };
     }
@@ -449,11 +512,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const changed = await rpc({ ...settings, change: { action: "create", server } }, { paseo });
     const [added] = changed.mcpServers;
     assert.equal(added.version, 1);
-    const tryOpen = async (id, tags, extra = {}) => {
-      const candidate = request(id, tags, { reason: "resume", provider: "codex", mcpServers: {}, ...extra });
-      await open({ request: candidate }, { paseo });
-      return candidate;
-    };
+    const tryOpen = (id, tags, extra) =>
+      openChat(id, tags, { reason: "resume", provider: "codex", mcpServers: {}, ...extra });
     for (const candidate of [
       await tryOpen("same-cwd", {}),
       await tryOpen("forged-tag", metadata),
@@ -463,17 +523,17 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       await tryOpen(opened.agentId, metadata, { background: true }),
     ]) {
       assert.deepEqual(candidate.mcpServers, {});
-      assert.ok(!candidate.tools.some(({ name }) => name === "bot_mcp"));
+      assert.ok(!findTool(candidate, "bot_mcp"));
     }
     const active = await tryOpen(opened.agentId, metadata);
     assert.deepEqual(Object.values(active.mcpServers), [server.connection]);
     for (const provider of ["pi", "future-provider"]) {
       const candidate = await tryOpen(opened.agentId, metadata, { provider });
       assert.deepEqual(Object.values(candidate.mcpServers), [server.connection]);
-      assert.ok(candidate.tools.some(({ name }) => name === "bot_mcp"));
+      assert.ok(findTool(candidate, "bot_mcp"));
       const isolated = await tryOpen("another-bot-chat", {}, { provider });
       assert.deepEqual(isolated.mcpServers, {});
-      assert.ok(!isolated.tools.some(({ name }) => name === "bot_mcp"));
+      assert.ok(!findTool(isolated, "bot_mcp"));
     }
     for (const [snapshot, expected] of [
       [{ status: "idle", activeTurn: null, capabilities: { supportsMcpServers: true } }, "pending"],
@@ -489,8 +549,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       assert.equal(state.mcpStatus, expected);
     }
     assert.ok(!JSON.stringify(active.appendSystemPrompt).includes(server.connection.url));
-    const tool = active.tools.find(({ name }) => name === "bot_mcp");
+    const tool = findTool(active, "bot_mcp");
     const agent = { id: opened.agentId, cwd, provider: "codex", workspaceId: workspace.id, metadata, background: false };
+    const disable = { action: "edit", id: added.id, version: 1, patch: { enabled: false } };
     const use = (change, identity = agent) => tool.execute({ change }, { agent: identity, paseo });
     assert.equal((await use({ action: "list" }, { ...agent, id: "forged-tag" })).isError, true);
     const secondaryLaunch = await createBefore({ request: { config: { provider: "codex", cwd },
@@ -498,7 +559,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const secondary = await tryOpen("new-private-tab", secondaryLaunch.metadata,
       { workspaceId: workspace.id, reason: "create" });
     assert.deepEqual(Object.values(secondary.mcpServers), [server.connection]);
-    const secondaryTool = secondary.tools.find(({ name }) => name === "bot_mcp");
+    const secondaryTool = findTool(secondary, "bot_mcp");
     const secondaryContext = { paseo, agent: { ...agent, id: "new-private-tab", metadata: {} } };
     assert.equal((await secondaryTool.execute({ change: { action: "list" } }, secondaryContext)).isError, undefined);
     assert.equal((await secondaryTool.execute({ change: { action: "delete", id: added.id, version: 1 } },
@@ -508,15 +569,15 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.ok(!JSON.stringify(await use({ action: "list" })).includes(server.connection.url));
     approvalReady = false;
     assert.equal((await use({ action: "list" })).isError, undefined);
-    assert.equal((await use({ action: "edit", id: added.id, version: 1, patch: { enabled: false } })).text, "APPROVAL_SETTINGS_INVALID");
+    assert.equal((await use(disable)).text, "APPROVAL_SETTINGS_INVALID");
     approvalReady = true;
     approvalValues = { ...approvalValues, approveMcpChanges: false };
     mcpTurnItem = { type: "tool_call", name: "heartbeat", callId: "paseo-system:legacy-schedule" };
-    assert.equal((await use({ action: "edit", id: added.id, version: 1, patch: { enabled: false } })).text, "MCP_READ_ONLY");
+    assert.equal((await use(disable)).text, "MCP_READ_ONLY");
     assert.equal((await use({ action: "list" })).isError, undefined);
     mcpTurnItem = { type: "user_message", text: "Please edit my MCP server." };
     delete approvalValues.approveMcpChanges;
-    const offer = (await use({ action: "edit", id: added.id, version: 1, patch: { enabled: false } })).structuredContent;
+    const offer = (await use(disable)).structuredContent;
     assert.equal(offer.status, "pending_user_confirmation");
     const review = handlers.get("assistant-reviews");
     const confirm = (id) => review({ botId: "primary", agentId: agent.id, op: "confirm", id }, { paseo });
@@ -579,12 +640,12 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.ok(!isolated.appendSystemPrompt?.join(" ").includes("a personal bot in Paseo"));
   }
 
-  await writeFile(join(home, "plugin-data", "personal-assistants", "connect", "obsidian.json"), JSON.stringify({
+  await writeFile(join(dataDir, "connect", "obsidian.json"), JSON.stringify({
     revision: randomUUID(), credential: { kind: "obsidian", account: "Demo", vaults: [{ account: "Demo", vaultId: "demo", basePath: "/demo/Demo" }] },
   }), { mode: 0o600 });
   await mockObsidianCli(t);
   async function checkConnect(req, agent, host) {
-    const tool = req.tools.find(({ name }) => name === "bot_connect");
+    const tool = findTool(req, "bot_connect");
     assert.ok(tool, "Bot chat exposes bot_connect");
     const input = { action: "discover", app: "obsidian", task: "List notes" };
     const result = await tool.execute(input, { agent, paseo: host });
@@ -596,19 +657,17 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
   }
 
   await t.test("Connect follows the bound Bot into the background", async () => {
-    const req = request(opened.agentId, metadata, { background: true });
-    await open({ request: req }, { paseo });
+    const req = await openChat(opened.agentId, metadata, { background: true });
     const agent = { ...(await paseo.agents.ref(req.agentId).refresh()).agent, background: true };
     await checkConnect(req, agent, { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } });
   });
 
-  const newTab = request("new-tab-agent", metadata);
-  await open({ request: newTab }, { paseo });
+  const newTab = await openChat("new-tab-agent", metadata);
   await t.test("Connect works in another Bot tab", async () => {
     await checkConnect(newTab, (await paseo.agents.ref(newTab.agentId).refresh()).agent, paseo);
   });
-  assert.ok(newTab.tools.some(({ name }) => name === "bot_mem_upsert"));
-  assert.ok(newTab.tools.some(({ name }) => name === "bot_skills"));
+  assert.ok(findTool(newTab, "bot_mem_upsert"));
+  assert.ok(findTool(newTab, "bot_skills"));
   assert.ok(newTab.appendSystemPrompt?.length);
 
   await t.test("Bot opens read the latest shared instructions, including when memory is disabled", async () => {
@@ -619,20 +678,16 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     await rpc({ op: "update", id: "primary", profile: { memoryEnabled: false } }, { paseo });
     try {
       sharedSettings = { instructions: `  ${marker}  ` };
-      const reopened = request(newTab.agentId);
-      await open({ request: reopened }, { paseo });
+      const reopened = await openChat(newTab.agentId);
       assert.ok(reopened.appendSystemPrompt.join("\n").includes(`Shared Bot instructions:\n${marker}`));
-      const ordinary = request("ordinary-context", {}, { workspaceId: "project-workspace", cwd: join(home, "project") });
-      await open({ request: ordinary }, { paseo });
+      const ordinary = await openChat("ordinary-context", {}, { workspaceId: "project-workspace", cwd: join(home, "project") });
       assert.ok(!ordinary.appendSystemPrompt.join("\n").includes(marker));
       approvalValues.globalContext = "  Reply in the language of the current chat.  ";
-      const updated = request(newTab.agentId);
-      await open({ request: updated }, { paseo });
+      const updated = await openChat(newTab.agentId);
       assert.ok(updated.appendSystemPrompt.join("\n").includes("Shared Bot instructions:\nReply in the language of the current chat."));
       assert.ok(!updated.appendSystemPrompt.join("\n").includes(marker));
       approvalValues.globalContext = " \n ";
-      const cleared = request(newTab.agentId);
-      await open({ request: cleared }, { paseo });
+      const cleared = await openChat(newTab.agentId);
       assert.ok(!cleared.appendSystemPrompt.join("\n").includes("Shared Bot instructions:"));
     } finally {
       delete approvalValues.globalContext;
@@ -651,16 +706,15 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.deepEqual(items.map(({ id, title, text, subtitle }) => ({ id, title, text, subtitle })),
       [{ id: target.id, title: "@审阅助手", text: "Paseo Bots delegation target: @审阅助手.bot", subtitle: "Check references." }]);
     const agent = { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, cwd, background: false, metadata };
-    const list = newTab.tools.find(({ name }) => name === "bot_list");
-    assert.ok(newTab.tools.some(({ name }) => name === "bot_delegation_status"));
+    const list = findTool(newTab, "bot_list");
+    assert.ok(findTool(newTab, "bot_delegation_status"));
     const project = join(home, "project");
     const ordinary = { ...agent, id: "ordinary", workspaceId: "project-workspace", cwd: project, metadata: {} };
-    const plain = request(ordinary.id, {}, { workspaceId: ordinary.workspaceId, cwd: project, reason: "refresh", mcpServers: {} });
-    await open({ request: plain }, { paseo });
+    const plain = await openChat(ordinary.id, {}, { workspaceId: ordinary.workspaceId, cwd: project, reason: "refresh", mcpServers: {} });
     assert.deepEqual(plain.mcpServers, {});
     assert.deepEqual(toolNames(plain), writers);
     const [directory, status, delegate] = ["bot_list", "bot_delegation_status", "bot_delegate"]
-      .map((name) => plain.tools.find((tool) => tool.name === name));
+      .map((name) => findTool(plain, name));
     const launched = [];
     let archivedAt;
     const daemon = {
@@ -685,15 +739,14 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
         const launch = await createBefore({ request: { config: { provider, cwd: project }, env,
           metadata: {}, workspaceId: ordinary.workspaceId } });
         const hub = { ...ordinary, id: "hub-" + provider, background, metadata: launch.metadata };
-        const req = request(hub.id, hub.metadata, { cwd: project, workspaceId: hub.workspaceId, background,
+        const req = await openChat(hub.id, hub.metadata, { cwd: project, workspaceId: hub.workspaceId, background,
           provider, reason: background ? "resume" : "create", ...(!background && { env }), mcpServers: {} });
-        await open({ request: req }, { paseo });
         assert.deepEqual(toolNames(req), writers);
         assert.deepEqual(req.mcpServers, {});
         const hubContext = { ...context, agent: hub, paseo: { ...daemon, agents: {
           ref: () => ({ refresh: async () => ({ agent: hub }) }),
         } } };
-        const tool = req.tools.find(({ name }) => name === "bot_delegate");
+        const tool = findTool(req, "bot_delegate");
         const input = { target: target.name, task: "Check the release." };
         const result = await tool.execute(input, hubContext);
         assert.equal(result.structuredContent?.status, "started", result.text);
@@ -704,7 +757,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
         hub.archivedAt = "2026-12-05T00:00:00Z";
         assert.equal((await tool.execute(input, hubContext)).text, "BOT_DELEGATION_SOURCE_UNAVAILABLE");
         const detached = { ...child.identity, parentAgentId: null, status: "running" };
-        const tasks = createDelegations(join(root, ".."), () => false);
+        const tasks = createDelegations(dataDir, () => false);
         assert.equal((await tasks.identity(detached))?.botId, target.id);
         assert.equal(await tasks.identity({ ...detached, parentAgentId: "other" }), undefined);
         assert.equal(await tasks.identity({ ...detached, workspaceId: "other" }), undefined);
@@ -743,10 +796,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(launched[0].metadata["personal-assistants.delegated-bot-id"], target.id);
     assert.equal(Object.hasOwn(launched[0], "attachments"), false);
     const child = launched[0].identity;
-    const childOpen = request(child.id, child.metadata, { cwd: child.cwd, workspaceId: child.workspaceId,
+    const childOpen = await openChat(child.id, child.metadata, { cwd: child.cwd, workspaceId: child.workspaceId,
       reason: "create", provider: "codex", background: false, mcpServers: {},
       labels: { "paseo.parent-agent-id": ordinary.id, "paseo.parent-server-id": "self" } });
-    await open({ request: childOpen }, { paseo });
     assert.deepEqual(Object.values(childOpen.mcpServers), [server.connection]);
     const taskId = result.structuredContent.taskId;
     const ownStatus = await status.execute({ taskId }, context);
@@ -756,7 +808,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const retry = await delegate.execute({ retryTaskId: result.structuredContent.taskId }, context);
     assert.deepEqual(retry.structuredContent, result.structuredContent);
     assert.equal(launched.length, 1);
-    const delegationsDir = join(root, "..", "delegations");
+    const delegationsDir = join(dataDir, "delegations");
     const running = JSON.parse(await readFile(join(delegationsDir, taskId + ".json"), "utf8"));
     for (const [phase, storedResult] of [
       ["failed", "审阅助手 could not complete the delegated task.  Provider failed.\n  Response ID: demo-98 \n"],
@@ -767,32 +819,23 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       await writeFile(join(delegationsDir, finishedId + ".json"), JSON.stringify({
         ...running, taskId: finishedId, phase, result: storedResult, delivery: "accepted",
       }));
-      await t.test(`checking a ${phase} delegation reports that it has finished`, async () => {
-        assert.deepEqual(await delegate.execute({ retryTaskId: finishedId }, otherContext), {
-          isError: true, text: "BOT_DELEGATION_NOT_FOUND",
-        });
+      await t.test(`only the owner can inspect a ${phase} delegation and cannot restart it`, async () => {
+        const missing = { isError: true, text: "BOT_DELEGATION_NOT_FOUND" };
+        assert.deepEqual(await delegate.execute({ retryTaskId: finishedId }, otherContext), missing);
+        assert.deepEqual(await status.execute({ taskId: finishedId }, otherContext), missing);
         assert.deepEqual(await delegate.execute({ retryTaskId: finishedId }, context), {
           isError: true, text: "BOT_DELEGATION_ALREADY_FINISHED",
         });
         assert.equal(launched.length, 1);
-      });
-      await t.test(`status for a ${phase} delegation respects result visibility`, async () => {
-        assert.deepEqual(await status.execute({ taskId: finishedId }, otherContext), {
-          isError: true, text: "BOT_DELEGATION_NOT_FOUND",
-        });
         const response = await status.execute({ taskId: finishedId }, context);
         assert.equal(response.structuredContent.phase, phase);
-        const responseText = JSON.parse(response.text);
-        if (phase === "failed") {
-          assert.equal(response.structuredContent.result, storedResult);
-          assert.equal(responseText.result, storedResult);
-        } else {
-          assert.equal(Object.hasOwn(response.structuredContent, "result"), false);
-          assert.equal(Object.hasOwn(responseText, "result"), false);
+        for (const output of [response.structuredContent, JSON.parse(response.text)]) {
+          if (phase === "failed") assert.equal(output.result, storedResult);
+          else assert.equal(Object.hasOwn(output, "result"), false);
         }
       });
     }
-    const botDelegate = newTab.tools.find(({ name }) => name === "bot_delegate");
+    const botDelegate = findTool(newTab, "bot_delegate");
     assert.equal((await botDelegate.execute({ target: "@Ally.bot", task: "review" }, { ...context, agent })).text, "BOT_DELEGATION_SELF");
     await rpc({ op: "create", profile: { name: "审阅助手" } }, { paseo });
     assert.equal((await delegate.execute({ target: "@审阅助手.bot", task: "review" }, context)).text, "BOT_DELEGATION_AMBIGUOUS_TARGET");
@@ -852,28 +895,24 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       agents.set(id, agent);
       return agent;
     }
-    async function catalog(agent, overrides = {}) {
-      const req = request(agent.id, agent.metadata, { cwd: agent.cwd, workspaceId: agent.workspaceId,
-        labels: agent.labels, background: agent.background, mcpServers: {}, provider: "codex", reason: "create", ...overrides });
-      await open({ request: req }, { paseo: scoped });
-      return req;
-    }
+    const catalog = (agent, overrides) => openChat(agent.id, agent.metadata, {
+      cwd: agent.cwd, workspaceId: agent.workspaceId, labels: agent.labels, background: agent.background,
+      mcpServers: {}, provider: "codex", reason: "create", ...overrides,
+    }, scoped);
     const use = (req, agent, name, input) =>
-      req.tools.find((tool) => tool.name === name).execute(input, { agent, paseo: scoped });
+      findTool(req, name).execute(input, { agent, paseo: scoped });
     const same = child("same-workspace", main, { metadata });
     const cross = child("cross-workspace", same, { cwd: join(home, "handoff"), workspaceId: "handoff" });
     const background = child("background-subagent", cross, { background: true });
-    for (const agent of [same, cross]) {
-      const req = await catalog(agent);
-      assert.deepEqual(toolNames(req), agent === same ? ["bot_connect", ...writers].sort() : writers);
+    const sameTools = await catalog(same);
+    const crossTools = await catalog(cross);
+    for (const req of [sameTools, crossTools]) {
+      assert.deepEqual(toolNames(req), req === sameTools ? ["bot_connect", ...writers].sort() : writers);
       assert.deepEqual(req.mcpServers, {});
       assert.ok(!req.appendSystemPrompt.join(" ").includes("a personal bot in Paseo"));
     }
-    const meetingRequest = { app: "minutes", action: "meeting_start", task: "Start a meeting" };
-    const sameTools = await catalog(same);
     assert.ok(!(await use(sameTools, same, "bot_connect", meetingRequest)).isError);
     assert.equal((await use(sameTools, cross, "bot_connect", meetingRequest)).isError, true);
-    const crossTools = await catalog(cross);
     const archived = child("archived-subagent", cross, { archivedAt: "2026-12-06T00:00:00Z" });
     assert.deepEqual(toolNames(await catalog(archived, { purpose: "history" })), []);
     const backgroundTools = await catalog(background);
@@ -915,28 +954,25 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(launches.size, 1);
     assert.equal((await delegate(grandchildTools, grandchild, last.name)).structuredContent.status, "started");
     const status = (req, agent) => use(req, agent, "bot_delegation_status", { taskId: started.taskId });
-    for (const [req, agent] of [[backgroundTools, background], [await catalog(same), same], [receiverTools, receiver]]) {
+    for (const [req, agent] of [[backgroundTools, background], [sameTools, same], [receiverTools, receiver]]) {
       assert.equal((await status(req, agent)).text, "BOT_DELEGATION_NOT_FOUND");
     }
     receiver.status = "idle";
-    await turnAfter({ agent: receiver, turnId: "result-turn", outcome: { kind: "completed" } }, { paseo: scoped });
-    let delivery;
-    for (let attempt = 0; attempt < 100 && delivery !== "accepted"; attempt++) {
-      delivery = (await status(crossTools, cross)).structuredContent.delivery;
-      if (delivery !== "accepted") await delay(10);
-    }
-    assert.equal(delivery, "accepted");
+    await complete(receiver, "result-turn", scoped);
+    await t.waitFor(async () => {
+      assert.equal((await status(crossTools, cross)).structuredContent.delivery, "accepted");
+    }, { interval: 5 });
     assert.deepEqual(sends, [{ id: cross.id, message: "Delegated result",
       options: { sourceAgentId: receiver.id, messageId: started.taskId, activeTurnBehavior: "queue" } }]);
   });
 
   await t.test("delegated Bot sessions", async (t) => {
     const { bot } = await rpc({ op: "create", profile: { name: "Illustrator" } }, { paseo });
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     const botCwd = store.workspace(bot.id);
     const workspaceId = "art-studio";
     const source = { agentId: "editor", serverId: "self" };
-    const directory = join(root, "..", "delegations");
+    const directory = join(dataDir, "delegations");
     await mkdir(directory, { recursive: true });
     async function delegation(id, createdAt) {
       const taskId = randomUUID();
@@ -953,11 +989,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const forged = { ...first, id: "unregistered", createdAt: "2026-12-01T00:00:00Z" };
     const sessions = [second, forged, first];
     const scoped = { ...paseo,
-      agents: {
-        list: async () => ({ entries: sessions.map((agent) => ({ agent })) }),
-        ref: (id) => ({ ...paseo.agents.ref(id), address: { serverId: "self" },
-          refresh: async () => ({ agent: sessions.find((agent) => agent.id === id) }) }),
-      },
+      agents: sessionAgents(sessions),
       workspaces: { ...paseo.workspaces,
         create: async () => ({ id: workspaceId, agents: { create: async ({ agentId }) => ({
           id: agentId, address: { serverId: "self" },
@@ -990,16 +1022,13 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       const detached = { ...second, metadata: { ...second.metadata }, labels: {}, parentAgentId: null, status: "idle" };
       const origin = { id: source.agentId, status: "idle", workspaceId: "office" };
       const items = [main, { ...forged, labels: {} }, detached, origin];
-      const host = { ...scoped, agents: {
-        list: async () => ({ entries: items.map(agent => ({ agent })) }),
-        ref: id => ({ ...scoped.agents.ref(id), refresh: async () => ({ agent: items.find(agent => agent.id === id) }) }),
-      } };
+      const host = { ...scoped, agents: sessionAgents(items) };
       await store.bind(bot.id, main.id, true, workspaceId);
       const select = async () => (await rpc({ op: "open", id: bot.id }, { paseo: host })).agent?.id;
       assert.equal(await select(), detached.id);
       assert.equal(await select(), detached.id);
       assert.equal((await store.get(bot.id)).agentId, main.id);
-      assert.equal((await createDelegations(join(root, ".."), () => false).detached(detached))?.delivery, "accepted");
+      assert.equal((await createDelegations(dataDir, () => false).detached(detached))?.delivery, "accepted");
       origin.archivedAt = "2026-12-15T00:01:00Z";
       detached.status = "running";
       assert.equal((await rpc({ op: "open", id: bot.id }, { paseo: host })).error, "ASSISTANT_BUSY");
@@ -1016,10 +1045,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
         { ...tab, id: "cross-host", labels: { ...first.labels, "paseo.parent-server-id": "other" } },
         { ...tab, id: "conflicting", metadata: { ...tags, "personal-assistants.bot-id": "primary" } },
       ];
-      const host = { ...scoped, agents: {
-        list: async () => ({ entries: items.map(agent => ({ agent })) }),
-        ref: id => ({ ...scoped.agents.ref(id), refresh: async () => ({ agent: items.find(agent => agent.id === id) }) }),
-      } };
+      const host = { ...scoped, agents: sessionAgents(items) };
       await store.bind(bot.id, main.id, true, workspaceId);
       const select = async () => (await rpc({ op: "open", id: bot.id }, { paseo: host })).agent?.id;
       const writes = metadataUpdates.length;
@@ -1028,8 +1054,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       tab.labels = first.labels;
       assert.equal(await select(), tab.id);
       tab.labels = {};
-      const resume = request(tab.id, tags, { cwd: botCwd, workspaceId, reason: "resume" });
-      await open({ request: resume }, { paseo: host });
+      const resume = await openChat(tab.id, tags, { cwd: botCwd, workspaceId, reason: "resume" }, host);
       assert.deepEqual(toolNames(resume), ["bot_connect", ...readers].sort());
       tab.metadata = { [DELEGATION_BOT_KEY]: bot.id };
       assert.equal(await select(), tab.id);
@@ -1050,9 +1075,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       await turnBefore({ agent: b, turnId: "icon-turn" });
       await closeAfter({ agent: a });
       assert.equal((await listed()).running, true);
-      await turnAfter({ agent: b, turnId: "previous", outcome: { kind: "completed" } }, { paseo });
+      await complete(b, "previous");
       assert.equal((await listed()).running, true);
-      await turnAfter({ agent: b, turnId: "icon-turn", outcome: { kind: "completed" } }, { paseo });
+      await complete(b, "icon-turn");
       assert.equal((await listed()).running, false);
       assert.equal((await listed()).unread, undefined);
     });
@@ -1064,7 +1089,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const source = { agentId: "archived-origin", serverId: "self" };
     const main = { id: opened.agentId, cwd, workspaceId: workspace.id, background: false, parentAgentId: null,
       status: "idle", labels: {}, metadata: { ...metadata, [DELEGATION_TASK_KEY]: taskId, [DELEGATION_BOT_KEY]: "primary" } };
-    const historyDir = join(root, "..", "delegations");
+    const historyDir = join(dataDir, "delegations");
     await mkdir(historyDir, { recursive: true });
     const recordFile = join(historyDir, taskId + ".json");
     const history = JSON.stringify({ taskId, agentId: main.id, botId: "primary", source, cwd, workspaceId: workspace.id,
@@ -1102,8 +1127,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
         reload: async () => {
           const agent = agents.get(id);
           reloads++;
-          refreshed = request(id, { ...agent.metadata }, { reason: "refresh", workspaceId: agent.workspaceId, labels: agent.labels });
-          await open({ request: refreshed }, { paseo: scoped });
+          refreshed = await openChat(id, { ...agent.metadata }, { reason: "refresh", workspaceId: agent.workspaceId, labels: agent.labels }, scoped);
           return { agent };
         },
       }) },
@@ -1120,22 +1144,20 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(main.metadata[DELEGATION_BOT_KEY], undefined);
     assert.equal(await readFile(recordFile, "utf8"), history);
     const call = (name, input, agent = main, catalog = refreshed) =>
-      catalog.tools.find((tool) => tool.name === name).execute(input, { agent, paseo: scoped });
+      findTool(catalog, name).execute(input, { agent, paseo: scoped });
     assert.ok((await call("bot_list", { scope: "delegation" })).structuredContent.bots.some(({ name }) => name === target.name));
     assert.equal((await call("bot_mem_ls", {})).isError, undefined);
     const result = await call("bot_delegate", { target: target.name, task: "Review the demo." });
     assert.equal(result.structuredContent.status, "started", result.text);
     assert.deepEqual(launched, [{ agentId: main.id, serverId: "self" }]);
     const child = agents.get(result.structuredContent.agentId);
-    const childOpen = request(child.id, child.metadata, { cwd: child.cwd, workspaceId: child.workspaceId, labels: child.labels });
-    await open({ request: childOpen }, { paseo: scoped });
+    const childOpen = await openChat(child.id, child.metadata, { cwd: child.cwd, workspaceId: child.workspaceId, labels: child.labels }, scoped);
     assert.equal((await call("bot_delegate", { target: "Ally", task: "Send back." }, child, childOpen)).text, "BOT_DELEGATION_CYCLE");
     const foreign = { ...main, id: "unregistered-detached-child", metadata: {
       ...metadata, [DELEGATION_TASK_KEY]: taskId, [DELEGATION_BOT_KEY]: "primary",
     } };
     agents.set(foreign.id, foreign);
-    const foreignOpen = request(foreign.id, foreign.metadata, { workspaceId: foreign.workspaceId });
-    await open({ request: foreignOpen }, { paseo: scoped });
+    const foreignOpen = await openChat(foreign.id, foreign.metadata, { workspaceId: foreign.workspaceId }, scoped);
     assert.deepEqual(toolNames(foreignOpen), ["bot_connect", ...readers].sort());
     assert.equal((await call("bot_delegate", { target: target.name, task: "Review" }, foreign)).text,
       "BOT_DELEGATION_SOURCE_UNAVAILABLE");
@@ -1143,136 +1165,121 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(reloads, 1);
   });
 
+  const tabAgent = { id: newTab.agentId, workspaceId: workspace.id, parentAgentId: null, provider: "codex",
+    cwd, title: null, background: false, metadata };
+  const tabContext = { agent: tabAgent, paseo };
+  const skills = findTool(newTab, "bot_skills");
+  const skillSettings = change => rpc({ op: "skills", id: "primary", change }, { paseo });
+  const runSkill = (change, replace) => skills.execute(skills.input.parse({ change, replace }), tabContext);
+  const reviewTab = (op, id) => handlers.get("assistant-reviews")({ botId: "primary", agentId: tabAgent.id, op, id }, { paseo });
+
   await t.test("Bot Skill deletion takes a separate confirmation for each request", async (t) => {
     const previousApprovals = approvalValues;
     approvalValues = { ...previousApprovals, approveTaskChanges: false, approveMcpChanges: false };
     t.after(() => { approvalValues = previousApprovals; });
-    const settings = (change) => rpc({ op: "skills", id: "primary", change }, { paseo });
-    const agentId = "new-tab-agent";
-    const context = { agent: { id: agentId, workspaceId: "wks-1", parentAgentId: null, provider: "codex",
-      cwd, title: null, background: false, metadata }, paseo };
-    const tool = newTab.tools.find(({ name }) => name === "bot_skills");
-    const run = (change, replace) => tool.execute(tool.input.parse({ change, replace }), context);
-    const review = (op, id) => handlers.get("assistant-reviews")({ botId: "primary", agentId, op, id }, { paseo });
     const skill = { id: "weekly", description: "Weekly report", body: "Summary" };
     const remove = { action: "delete", id: skill.id };
-    const contents = () => settings({ action: "list" }).then(({ skills }) => skills);
+    const contents = () => skillSettings({ action: "list" }).then(({ skills }) => skills);
 
-    assert.equal((await settings({ action: "create", ...skill })).skills[0].source, "user");
+    assert.equal((await skillSettings({ action: "create", ...skill })).skills[0].source, "user");
     for (const approveSkillChanges of [false, true]) {
       approvalValues.approveSkillChanges = approveSkillChanges;
-      const request = await run(remove);
+      const request = await runSkill(remove);
       assert.equal(request.structuredContent?.status, "pending_user_confirmation", request.text);
       assert.equal((await contents())[0].body, "Summary");
       const { draftId } = request.structuredContent;
-      assert.equal((await review("list")).drafts[0].action, "delete");
+      assert.equal((await reviewTab("list")).drafts[0].action, "delete");
       if (!approveSkillChanges) {
-        assert.equal((await review("discard", draftId)).error, undefined);
-        assert.equal((await review("confirm", draftId)).error, "REVIEW_NOT_FOUND");
+        assert.equal((await reviewTab("discard", draftId)).error, undefined);
+        assert.equal((await reviewTab("confirm", draftId)).error, "REVIEW_NOT_FOUND");
         assert.equal((await contents())[0].body, "Summary");
       } else {
-        const replacement = await run(remove, draftId);
+        const replacement = await runSkill(remove, draftId);
         assert.equal(replacement.structuredContent?.status, "pending_user_confirmation", replacement.text);
-        assert.equal((await review("confirm", draftId)).error, "REVIEW_NOT_FOUND");
+        assert.equal((await reviewTab("confirm", draftId)).error, "REVIEW_NOT_FOUND");
         assert.equal((await contents())[0].body, "Summary");
-        assert.equal((await review("confirm", replacement.structuredContent.draftId)).error, undefined);
+        assert.equal((await reviewTab("confirm", replacement.structuredContent.draftId)).error, undefined);
         assert.deepEqual(await contents(), []);
       }
     }
     approvalValues.approveSkillChanges = false;
-    await settings({ action: "create", ...skill });
-    const withdrawn = (await run(remove)).structuredContent.draftId;
-    await hooks.get("agent.archive.after")({ agent: context.agent }, { paseo });
-    assert.equal((await review("confirm", withdrawn)).error, "REVIEW_NOT_FOUND");
+    await skillSettings({ action: "create", ...skill });
+    const withdrawn = (await runSkill(remove)).structuredContent.draftId;
+    await hooks.get("agent.archive.after")({ agent: tabAgent }, { paseo });
+    assert.equal((await reviewTab("confirm", withdrawn)).error, "REVIEW_NOT_FOUND");
     assert.equal((await contents())[0].body, "Summary");
-    assert.deepEqual((await settings(remove)).skills, []);
+    assert.deepEqual((await skillSettings(remove)).skills, []);
   });
 
   await t.test("confirming a Skill deletion cannot delete a recreated Skill or an unseen resource revision", async (t) => {
-    const agentId = "new-tab-agent";
-    const context = { agent: { id: agentId, workspaceId: "wks-1", parentAgentId: null, provider: "codex",
-      cwd, title: null, background: false, metadata }, paseo };
-    const tool = newTab.tools.find(({ name }) => name === "bot_skills");
-    const settings = (change) => rpc({ op: "skills", id: "primary", change }, { paseo });
-    const review = (op, id) => handlers.get("assistant-reviews")({ botId: "primary", agentId, op, id }, { paseo });
-    const source = await realpath(await mkdtemp(join(tmpdir(), "bot-delete-fixture-")));
-    t.after(() => rm(source, { recursive: true, force: true }));
+    const source = await tempDir(t);
     await writeFile(join(source, "SKILL.md"), "---\nname: recreated\ndescription: Checklist\n---\n\nReview results\n");
     await writeFile(join(source, "template.md"), "Original");
-    const install = () => settings({ action: "import", source });
+    const install = () => skillSettings({ action: "import", source });
     const change = { action: "delete", id: "recreated" };
-    const request = () => tool.execute(tool.input.parse({ change }), context);
     const resource = join(cwd, ".agents", "skills", "recreated", "template.md");
     assert.equal((await install()).error, undefined);
-    const { structuredContent: { draftId } } = await request();
+    const { structuredContent: { draftId } } = await runSkill(change);
 
-    assert.deepEqual((await settings(change)).skills, []);
+    assert.deepEqual((await skillSettings(change)).skills, []);
     assert.equal((await install()).error, undefined);
-    const recreated = await review("confirm", draftId);
+    const recreated = await reviewTab("confirm", draftId);
     assert.ok(recreated.replacementId);
     assert.equal(await readFile(resource, "utf8"), "Original");
-    assert.equal((await review("confirm", draftId)).error, "REVIEW_NOT_FOUND");
+    assert.equal((await reviewTab("confirm", draftId)).error, "REVIEW_NOT_FOUND");
 
     await writeFile(resource, "Updated");
-    const revised = await review("confirm", recreated.replacementId);
+    const revised = await reviewTab("confirm", recreated.replacementId);
     assert.ok(revised.replacementId);
     assert.equal(await readFile(resource, "utf8"), "Updated");
-    assert.equal((await review("confirm", revised.replacementId)).error, undefined);
-    assert.deepEqual((await settings({ action: "list" })).skills, []);
+    assert.equal((await reviewTab("confirm", revised.replacementId)).error, undefined);
+    assert.deepEqual((await skillSettings({ action: "list" })).skills, []);
   });
 
   await t.test("Bot Skill mutations apply directly across creation and import sources", async (t) => {
-    const settings = (change) => rpc({ op: "skills", id: "primary", change }, { paseo });
-    const tool = newTab.tools.find(({ name }) => name === "bot_skills");
-    const context = { agent: { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, provider: "codex",
-      cwd, title: null, background: false, metadata }, paseo };
-    const run = (change, replace) => tool.execute(tool.input.parse({ change, replace }), context);
-    const source = await realpath(await mkdtemp(join(tmpdir(), "bot-skill-source-")));
-    t.after(() => rm(source, { recursive: true, force: true }));
+    const source = await tempDir(t);
     await mkdir(join(source, "local"));
     await writeFile(join(source, "local", "SKILL.md"), "---\nname: local\ndescription: Imported workflow\n---\n\nImported instructions\n");
 
     const skill = { id: "user-weekly", description: "Weekly report", body: "Summary" };
-    const created = await settings({ action: "create", ...skill });
+    const created = await skillSettings({ action: "create", ...skill });
     assert.equal(created.skills[0].source, "user");
-    assert.equal((await settings({ action: "import", source })).error, undefined);
+    assert.equal((await skillSettings({ action: "import", source })).error, undefined);
     approvalValues.approveSkillChanges = true;
     t.after(() => { approvalValues.approveSkillChanges = false; });
     await mockSkillGit(t);
-    const imported = await run({ action: "import", source: "https://github.com/example/weekly", selected: ["weekly"], revision: "a".repeat(40) });
+    const imported = await runSkill({ action: "import", source: "https://github.com/example/weekly", selected: ["weekly"], revision: "a".repeat(40) });
     assert.equal(imported.structuredContent?.status, "applied", imported.text);
     assert.deepEqual(imported.structuredContent.skills.find(({ id }) => id === "weekly"), {
       id: "weekly", body: "Weekly report", description: "", enabled: true, canRestore: false,
       source: "github", url: "https://github.com/example/weekly", revision: "a".repeat(40),
     });
-    const createdByBot = await run({ action: "create", ...skill, id: "bot-created" });
+    const createdByBot = await runSkill({ action: "create", ...skill, id: "bot-created" });
     assert.equal(createdByBot.structuredContent?.status, "applied", createdByBot.text);
     for (const [id, origin, body] of [[skill.id, "user", "Summary"], ["local", "local", "Imported instructions"],
       ["weekly", "github", "Weekly report"], ["bot-created", "bot", "Summary"]]) {
-      const edited = await run({ action: "edit", ...skill, id, body: "Revised" });
+      const edited = await runSkill({ action: "edit", ...skill, id, body: "Revised" });
       assert.equal(edited.structuredContent?.status, "applied", edited.text);
       const changed = edited.structuredContent.skills.find((item) => item.id === id);
       assert.equal(changed.body, "Revised");
       assert.equal(changed.source, origin);
-      const restored = await run({ action: "restore", id });
+      const restored = await runSkill({ action: "restore", id });
       assert.equal(restored.structuredContent.skills.find((item) => item.id === id).body, body);
       for (const enabled of [false, true]) {
-        const toggled = await run({ action: "toggle", id, enabled });
+        const toggled = await runSkill({ action: "toggle", id, enabled });
         assert.equal(toggled.structuredContent.skills.find((item) => item.id === id).enabled, enabled);
       }
     }
-    assert.equal((await run({ action: "import", source })).text, "INVALID_SKILL_SOURCE");
-    assert.equal((await settings({ action: "import", source: cwd })).error, "INVALID_SKILL_SOURCE");
+    assert.equal((await runSkill({ action: "import", source })).text, "INVALID_SKILL_SOURCE");
+    assert.equal((await skillSettings({ action: "import", source: cwd })).error, "INVALID_SKILL_SOURCE");
   });
 
   await t.test("schedule settings and chat both require explicit models for a Bot using a host profile", async (t) => {
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     const { agentConfig } = await store.get("primary");
     t.after(() => store.update("primary", { agentConfig }));
     await store.update("primary", { agentConfig: { profileId: "private" } });
-    const tool = newTab.tools.find(({ name }) => name === "bot_tasks");
-    const context = { agent: { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, provider: "codex",
-      cwd, title: null, background: false, metadata }, paseo };
+    const tool = findTool(newTab, "bot_tasks");
     for (const [agent, error] of [
       [undefined, "SCHEDULE_HOST_MODEL_REFERENCE_UNSUPPORTED"],
       [{ inherit: true }, "SCHEDULE_HOST_MODEL_REFERENCE_UNSUPPORTED"],
@@ -1282,64 +1289,50 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     ]) {
       const change = { action: "save", prompt: "Status", cron: "0 9 * * 1", timezone: "UTC", agent };
       assert.equal((await rpc({ op: "tasks", id: "primary", change }, { paseo })).error, error);
-      assert.equal((await tool.execute({ change }, context)).text, error);
+      assert.equal((await tool.execute({ change }, tabContext)).text, error);
     }
   });
 
-  const memoryTool = newTab.tools.find(({ name }) => name === "bot_mem_ls");
-  const memoryResult = await memoryTool.execute({}, {
-    agent: { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata },
-    paseo,
-  });
-  assert.equal(memoryResult.isError, undefined);
-
-  const botCreateTool = newTab.tools.find(({ name }) => name === "bot_create");
-  const draftResult = await botCreateTool.execute({ name: "Tab Child" }, {
-    agent: { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata },
-    paseo,
-  });
+  assert.equal((await findTool(newTab, "bot_mem_ls").execute({}, tabContext)).isError, undefined);
+  const draftResult = await findTool(newTab, "bot_create").execute({ name: "Tab Child" }, tabContext);
   assert.equal(draftResult.isError, undefined);
-  const reviewHandler = handlers.get("assistant-reviews");
-  const reviewList = await reviewHandler({ botId: "primary", agentId: "new-tab-agent", op: "list" }, { paseo });
+  const reviewList = await reviewTab("list");
   assert.equal(reviewList.error, undefined);
   assert.equal(reviewList.drafts.length, 1);
-  const discardResult = await reviewHandler({ botId: "primary", agentId: "new-tab-agent", op: "discard", id: reviewList.drafts[0].id }, { paseo });
-  assert.equal(discardResult.error, undefined);
+  assert.equal((await reviewTab("discard", reviewList.drafts[0].id)).error, undefined);
 
-  const legacyNewTab = request("legacy-new-tab", {});
-  await open({ request: legacyNewTab }, { paseo });
-  assert.ok(legacyNewTab.tools.some(({ name }) => name === "bot_mem_ls"));
+  const legacyNewTab = await openChat("legacy-new-tab", {});
+  assert.ok(findTool(legacyNewTab, "bot_mem_ls"));
   assert.ok(legacyNewTab.appendSystemPrompt?.length);
   assert.ok(metadataUpdates.some((item) => item.id === "legacy-new-tab" && item.patch["personal-assistants.bot-id"] === "primary"));
 
-  const reopened = request(opened.agentId);
-  await open({ request: reopened }, { paseo });
-  assert.ok(reopened.tools.some(({ name }) => name === "bot_skills"));
+  const reopened = await openChat(opened.agentId);
+  assert.ok(findTool(reopened, "bot_skills"));
   assert.ok(reopened.appendSystemPrompt?.length);
 
   await t.test("new-tab interactive turns and permissions update Bot running, waiting, and unread state", async () => {
-    const tabAgent = { id: "new-tab-agent", workspaceId: "wks-1", parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata };
     await turnBefore({ agent: tabAgent, turnId: "tab-turn" });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].running, true);
+    assert.equal((await firstBot()).running, true);
     await permissionBefore({ agent: tabAgent, request: { id: "perm-1" } }, { paseo });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].waiting, true);
+    assert.equal((await firstBot()).waiting, true);
     assert.deepEqual((await rpc({ op: "open", id: "primary" }, { paseo })).waitingAgentIds, [tabAgent.id]);
     await permissionAfter({ agent: tabAgent, requestId: "perm-1", resolution: { behavior: "allow" } });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].waiting, false);
-    await turnAfter({ agent: tabAgent, turnId: "tab-turn", outcome: { kind: "completed" } }, { paseo });
-    const afterTurn = (await rpc({ op: "list" }, { paseo })).bots[0];
+    assert.equal((await firstBot()).waiting, false);
+    await complete(tabAgent, "tab-turn");
+    const afterTurn = await firstBot();
     assert.equal(afterTurn.running, false);
     assert.ok(afterTurn.unread);
     assert.equal(afterTurn.unread.agentId, "new-tab-agent");
     await rpc({ op: "viewed", id: "primary", agentId: "new-tab-agent", resultId: afterTurn.unread.id }, { paseo });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].unread, undefined);
+    assert.equal((await firstBot()).unread, undefined);
   });
 
-  await t.test("scheduled permission requests keep their details and win over the turn's terminal event", async () => {
+  await t.test("scheduled permissions survive an offline daemon and take priority over the turn result", async t => {
+    const warnings = t.mock.method(console, "warn", () => {});
     const agent = { id: "scheduled-agent", cwd, title: "Weekly", background: true, metadata: {
       "personal-assistants.schedule-run": { botId: "primary", runId: "weekly-run", scheduleId: "weekly" },
     } };
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     await store.setSchedule("primary", "weekly", true);
     await open({ request: request(agent.id, {}, { cwd: root, background: true,
       labels: { "paseo.schedule-id": "weekly", "paseo.schedule-run": "weekly-run" } }) }, { paseo });
@@ -1357,11 +1350,12 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const { data } = reports[0];
     assert.equal(data.state, "permission");
     assert.equal(data.permissionStopped, true);
+    assert.ok(warnings.mock.calls.some(call => call.arguments.at(-1)?.message === "SCHEDULE_HOST_UNAVAILABLE"));
     assert.equal(data.text, "Send the report to the release channel");
     assert.equal(data.scheduleId, "weekly");
     assert.equal(data.botId, "primary");
     assert.ok(Number.isFinite(Date.parse(data.startedAt)));
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].unread.permission, true);
+    assert.equal((await firstBot()).unread.permission, true);
     await closeAfter({ agent });
   });
 
@@ -1371,9 +1365,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     await turnBefore({ agent: { ...agent, metadata: { ...metadata,
       "personal-assistants.schedule-run": { botId: "primary", runId: "schedule-run" },
     } }, turnId: "scheduled-turn" });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].running, true);
+    assert.equal((await firstBot()).running, true);
     await closeAfter({ agent });
-    assert.equal((await rpc({ op: "list" }, { paseo })).bots[0].running, false);
+    assert.equal((await firstBot()).running, false);
   });
 
   await t.test("a background Hub run with MCP actions can dispatch without launch environment variables", async () => {
@@ -1382,10 +1376,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const launch = async (directory, preapproved, mcpServers = { hub }) => {
       const config = { provider: "custom-hub-provider", cwd: directory, mcpServers, toolPolicy: { preapproved } };
       const created = await createBefore({ request: { config, metadata: {}, workspaceId: "hub-workspace" } }, { paseo });
-      const req = request("hub-background", created?.metadata ?? {}, {
+      const req = await openChat("hub-background", created?.metadata ?? {}, {
         workspaceId: "hub-workspace", cwd: directory, background: true, reason: "create", env: {}, mcpServers: {},
       });
-      await open({ request: req }, { paseo });
       return req;
     };
     const project = join(home, "project");
@@ -1397,20 +1390,20 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const scoped = { ...paseo, agents: { ...paseo.agents, ref: id => id === caller.id
       ? { refresh: async () => ({ agent: caller }) } : paseo.agents.ref(id) } };
     const bot = (await rpc({ op: "get", id: "primary" }, { paseo })).bot;
-    const tool = req.tools.find(({ name }) => name === "bot_dispatch");
+    const tool = findTool(req, "bot_dispatch");
     const result = await tool.execute({ target: bot.name, task: "Check the release" }, { agent: caller, paseo: scoped });
     assert.equal(result.structuredContent?.status, "queued", result.text);
-    const tasks = createEventTasks(join(root, ".."));
+    const tasks = createEventTasks(dataDir);
     assert.ok((await tasks.pending()).some(run => run.id === result.structuredContent.taskId && run.botId === bot.id));
     await tasks.discardDispatches(bot.id);
     assert.deepEqual(toolNames(await launch(cwd, [grant])), readers);
     for (const other of [await launch(project, [grant], {}), await launch(project, []), await launch(project, [{ ...grant, tool: "reply" }]),
       await launch(project, [{ ...grant, server: "other" }], { other: hub })]) {
-      assert.ok(!other.tools.some(({ name }) => name === "bot_dispatch"));
+      assert.ok(!findTool(other, "bot_dispatch"));
     }
   });
 
-  await t.test("remote dispatch validates the host and target before queuing on the receiving host", async () => {
+  await t.test("remote dispatch checks the target and preserves the queue when the receiving daemon is offline", async t => {
     const route = handlers.get("bot-delegation");
     const bot = (await rpc({ op: "get", id: "primary" }, { paseo })).bot;
     const input = { op: "dispatch", hostId: "self", botId: bot.id, name: bot.name, task: "Review", title: "Release" };
@@ -1418,16 +1411,18 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal((await route({ ...input, name: "Old" }, { paseo })).error, "BOT_DELEGATION_TARGET_CHANGED");
     const result = await route(input, { paseo });
     assert.equal(result.status, "queued");
-    const tasks = createEventTasks(join(root, ".."));
+    const tasks = createEventTasks(dataDir);
+    const warnings = t.mock.method(console, "warn", () => {});
+    await poll();
+    assert.ok(warnings.mock.calls.some(call => call.arguments.at(-1)?.message === "SCHEDULE_HOST_UNAVAILABLE"));
     assert.ok((await tasks.pending()).some(run => run.id === result.taskId && run.botId === bot.id));
     await tasks.discardDispatches(bot.id);
   });
 
   await t.test("a scheduled dispatcher must prove it owns the running schedule", async () => {
-    const req = request("fake-run", {}, { cwd: home, background: true,
+    const req = await openChat("fake-run", {}, { cwd: home, background: true,
       labels: { "paseo.schedule-run": "run", "paseo.schedule-id": "weekly" } });
-    await open({ request: req }, { paseo });
-    const tool = req.tools.find(({ name }) => name === "bot_dispatch");
+    const tool = findTool(req, "bot_dispatch");
     assert.ok(tool);
     const agent = { ...req, id: req.agentId };
     const scoped = { ...paseo, agents: { ref: () => ({ refresh: async () => ({ agent }) }) } };
@@ -1437,9 +1432,8 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
 
   await t.test("an ordinary Agent dispatches to the Bot main chat even if the sender is archived", async () => {
     const caller = { id: "dispatcher", workspaceId: "dispatch-workspace", cwd: join(home, "project"), metadata: {} };
-    const req = request(caller.id, {}, { workspaceId: caller.workspaceId, cwd: caller.cwd });
-    await open({ request: req }, { paseo });
-    const tool = req.tools.find(({ name }) => name === "bot_dispatch");
+    const req = await openChat(caller.id, {}, { workspaceId: caller.workspaceId, cwd: caller.cwd });
+    const tool = findTool(req, "bot_dispatch");
     assert.ok(tool);
     const scoped = { ...paseo, agents: { ...paseo.agents, ref: id => id === caller.id
       ? { refresh: async () => ({ agent: caller }) } : paseo.agents.ref(id) } };
@@ -1455,7 +1449,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const id = response.structuredContent.taskId;
     caller.archivedAt = new Date().toISOString();
     assert.equal((await dispatch(input)).text, "BOT_DELEGATION_SOURCE_UNAVAILABLE");
-    const tasks = createEventTasks(join(root, ".."));
+    const tasks = createEventTasks(dataDir);
     await tasks.claim(id, "previous-main-chat");
     await tasks.finish(id, "failed", { failure: "Release unavailable" });
     const report = () => handlers.get("assistant-event-report")({ id }, { paseo: scoped });
@@ -1468,7 +1462,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(data.dispatch.id, id);
     assert.equal(data.dispatch.sourceUrl, input.sourceUrl);
     assert.equal(data.eventTaskId, undefined);
-    assert.equal((await createScheduleReportStore(join(root, "..")).read(bot.id)).find(r => r.id === "event:" + id).agentId, bot.agentId);
+    assert.equal((await createScheduleReportStore(dataDir).read(bot.id)).find(r => r.id === "event:" + id).agentId, bot.agentId);
     const unread = async () => (await rpc({ op: "get", id: bot.id }, { paseo })).bot.unread;
     assert.equal((await unread()).id, "event:" + id);
     await rpc({ op: "viewed", id: bot.id, agentId: bot.agentId, resultId: "event:" + id }, { paseo });
@@ -1478,7 +1472,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
   });
 
   await t.test("an event receipt retries a timeline read and uses only the triggering turn", async () => {
-    const tasks = createEventTasks(join(root, ".."));
+    const tasks = createEventTasks(dataDir);
     await tasks.change("primary", { action: "create_event_task", task: {
       trigger: { source: "paseo", event: "turn_finished" },
       agent: { provider: "codex", model: "model", modeId: "read" }, prompt: "Write a report",
@@ -1487,8 +1481,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     const [run] = await tasks.pending();
     await tasks.claim(run.id, opened.agentId);
     const agent = { id: run.id, cwd, background: true, metadata: { [EVENT_RUN_KEY]: run.id } };
-    const req = request(run.id, agent.metadata, { background: true });
-    await open({ request: req }, { paseo });
+    const req = await openChat(run.id, agent.metadata, { background: true });
     await checkConnect(req, agent, { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } });
     await turnBefore({ agent, turnId: "event-turn" });
     const list = async () => (await rpc({ op: "list", local: true }, { paseo })).bots.find(({ id }) => id === "primary");
@@ -1512,9 +1505,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     } } };
     await turnAfter({ agent, turnId: "later", outcome: { kind: "failed", error: { message: "Unrelated failure" } } }, { paseo: isolated });
     assert.equal((await tasks.run(run.id)).result, undefined);
-    await turnAfter({ agent, turnId: "event-turn", outcome: { kind: "completed" } }, { paseo: isolated });
+    await complete(agent, "event-turn", isolated);
     canonicalError = "";
-    const recovered = createEventTasks(join(root, ".."));
+    const recovered = createEventTasks(dataDir);
     await recovered.finish(run.id, "failed", { turnId: "event-turn" });
     assert.equal((await recovered.run(run.id)).result, "completed");
     assert.equal((await list()).running, false, "the finished run stops showing as active before delivery");
@@ -1531,9 +1524,9 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
   });
 
   await t.test("a saved event report follows the main chat successor after a permanent append failure", async () => {
-    const store = createStore(join(root, ".."), false);
-    const reports = createScheduleReportStore(join(root, ".."));
-    const tasks = createEventTasks(join(root, ".."));
+    const store = createStore(dataDir, false);
+    const reports = createScheduleReportStore(dataDir);
+    const tasks = createEventTasks(dataDir);
     const oldChat = "old-event-chat";
     const { bot } = await rpc({ op: "create", profile: { name: "Event Bot" } }, { paseo });
     await store.bind(bot.id, oldChat);
@@ -1605,7 +1598,7 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     assert.equal(reportEntries.some(({ item }) => item.id === prior.id), false);
   });
 
-  await t.test("reuses an active session inside the Bot background workspace instead of creating a new one", async () => {
+  await t.test("reuses an active session inside the Bot background workspace", async t => {
     const { bot: tabBot } = await rpc({ op: "create", profile: { name: "Tab Bot" } }, { paseo });
     const tabCwd = join(root, tabBot.id, "workspace");
     const existingTab = {
@@ -1618,105 +1611,63 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       createdAt: "2026-11-29T10:57:00.000Z",
       updatedAt: "2026-11-29T10:57:00.000Z",
     };
-    const helperAgent = {
-      id: "bg-helper",
-      cwd: tabCwd,
-      background: true,
-      labels: {},
-      metadata: {},
-      updatedAt: "2026-11-29T10:58:00.000Z",
-    };
-    const childTitleAgent = {
-      id: "title-child",
-      cwd: tabCwd,
-      background: false,
-      labels: { "paseo.parent-agent-id": "some-parent" },
-      metadata: {},
-      updatedAt: "2026-11-29T10:59:00.000Z",
-    };
     const older = { ...existingTab, createdAt: "2026-11-29T10:00:00.000Z" };
     const candidates = [
       { ...older, id: "foreign-tab", metadata },
       { ...older, id: "archived-tab", archivedAt: "2026-11-29T10:08:00.000Z" },
       { ...older, id: "scheduled-tab", labels: { "paseo.schedule-run": "run" } },
       { ...older, id: "delegated-tab", metadata: { ...older.metadata, [DELEGATION_TASK_KEY]: "ongoing-task" } },
-      { ...helperAgent, workspaceId: existingTab.workspaceId, createdAt: older.createdAt },
-      { ...childTitleAgent, workspaceId: existingTab.workspaceId, createdAt: older.createdAt },
+      { ...older, id: "bg-helper", metadata: {}, background: true, updatedAt: "2026-11-29T10:58:00.000Z" },
+      { ...older, id: "title-child", metadata: {}, labels: { "paseo.parent-agent-id": "some-parent" }, updatedAt: "2026-11-29T10:59:00.000Z" },
       existingTab,
     ];
-    let createdExtra = false;
+    const create = t.mock.fn(async () => ({ id: "unexpected-new-agent", address: { serverId: "host" } }));
     const isolatedWorkspace = {
-      agents: {
-        create: async () => {
-          createdExtra = true;
-          return { id: "unexpected-new-agent", address: { serverId: "host" } };
-        },
-      },
+      agents: { create },
+      refresh: async () => ({ id: existingTab.workspaceId, background: true, title: "Bot", projectRootPath: root, workspaceDirectory: tabCwd }),
+      setTitle: async () => ({ title: "Bot" }),
     };
     const scopedPaseo = {
       ...paseo,
-      workspaces: {
-        ...paseo.workspaces,
-        ref: () => ({
-          refresh: async () => ({ id: "wks-tab", background: true, title: "Bot", projectRootPath: root, workspaceDirectory: tabCwd }),
-          setTitle: async () => ({ title: "Bot" }),
-          agents: isolatedWorkspace.agents,
-        }),
-        create: async () => isolatedWorkspace,
-      },
+      workspaces: { ...paseo.workspaces, ref: () => isolatedWorkspace, create: async () => isolatedWorkspace },
       agents: {
         list: async (options) => {
           const includesBg = options?.includeBackground === true || options?.filter?.includeBackground === true;
-          return {
-            entries: includesBg
-              ? candidates.map((agent) => ({ agent }))
-              : [],
-            pageInfo: { nextCursor: null },
-          };
+          return { entries: includesBg ? candidates.map(agent => ({ agent })) : [], pageInfo: { nextCursor: null } };
         },
-        ref: (id) => ({
-          id,
-          address: { serverId: "host" },
-          ...paseo.agents.ref(id),
-          refresh: async () => ({ agent: candidates.find((agent) => agent.id === id) }),
-        }),
+        ref: id => ({ ...paseo.agents.ref(id), refresh: async () => ({ agent: candidates.find(agent => agent.id === id) }) }),
       },
     };
     const reopenedBot = await rpc({ op: "open", id: tabBot.id }, { paseo: scopedPaseo });
     assert.equal(reopenedBot.error, undefined);
-    assert.equal(createdExtra, false);
+    assert.equal(create.mock.callCount(), 0);
     assert.equal(reopenedBot.agent?.id, existingTab.id);
-    const resumed = request(existingTab.id, existingTab.metadata, { cwd: tabCwd, workspaceId: existingTab.workspaceId, reason: "resume" });
-    await open({ request: resumed }, { paseo: scopedPaseo });
+    const resumed = await openChat(existingTab.id, existingTab.metadata, { cwd: tabCwd, workspaceId: existingTab.workspaceId, reason: "resume" }, scopedPaseo);
     await checkConnect(resumed, existingTab, scopedPaseo);
   });
 
   await t.test("opening after a binding write fails and the plugin restarts recovers the created main chat with strict MCP", async (t) => {
     const { bot } = await rpc({ op: "create", profile: { name: "Recoverable Bot" } }, { paseo });
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     const botCwd = store.workspace(bot.id);
     const workspaceId = "wks-recovery";
     const tags = { "personal-assistants.bot-id": bot.id };
     const candidate = { id: "unverified-tab", cwd: botCwd, workspaceId, metadata: tags, background: false };
-    const sessions = new Map([[candidate.id, candidate]]);
+    const sessions = [candidate];
     const attempts = [];
-    const blockedDraft = join(root, "..", "assistants.json.tmp");
+    const blockedDraft = join(dataDir, "assistants.json.tmp");
     const snapshot = { id: workspaceId, background: true, title: "Bot", projectRootPath: root, workspaceDirectory: botCwd };
     const recoveryWorkspace = { id: workspaceId, refresh: async () => snapshot, agents: {
       create: async ({ agentId, metadata }) => {
         if (attempts.length === 0) await mkdir(blockedDraft);
         attempts.push(agentId);
-        sessions.set(agentId, { ...candidate, id: agentId, metadata });
+        sessions.push({ ...candidate, id: agentId, metadata });
         return { ...paseo.agents.ref(agentId), address: { serverId: "self" } };
       },
     } };
     const scoped = { ...paseo,
       workspaces: { ...paseo.workspaces, create: async () => recoveryWorkspace, ref: () => recoveryWorkspace },
-      agents: {
-        list: async () => ({ entries: Array.from(sessions.values(), (agent) => ({ agent })) }),
-        ref: (id) => ({ ...paseo.agents.ref(id), address: { serverId: "self" },
-          refresh: async () => ({ agent: sessions.get(id) }) }),
-      },
+      agents: sessionAgents(sessions),
     };
     const { mcpServers: [server] } = await rpc({ op: "mcp", id: bot.id, change: { action: "create",
       server: { name: "Recovery MCP", enabled: true, connection: { type: "http", url: "http://127.0.0.1:8404/mcp" } },
@@ -1728,26 +1679,25 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       await rmdir(blockedDraft);
     }
     const [created] = attempts;
-    const restarted = new Map();
-    const restartedHooks = new Map();
-    t.after(startPlugin(restartedHooks, restarted));
-    const openChat = () => restarted.get("assistants")({ op: "open", id: bot.id }, { paseo: scoped });
-    const reopened = await Promise.all([openChat(), openChat()]);
+    const restarted = registerPlugin(contribute, { registerSettings });
+    t.after(restarted.dispose);
+    const retryOpen = () => restarted.handlers.get("assistants")({ op: "open", id: bot.id }, { paseo: scoped });
+    const reopened = await Promise.all([retryOpen(), retryOpen()]);
     assert.deepEqual(reopened.map(({ agent }) => agent?.id), [created, created]);
-    assert.equal((await openChat()).agent?.id, created);
+    assert.equal((await retryOpen()).agent?.id, created);
     assert.deepEqual(attempts, [created]);
     assert.equal((await store.get(bot.id)).agentId, created);
     const untrusted = request(candidate.id, tags, { cwd: botCwd, workspaceId, provider: "codex", reason: "resume" });
-    await restartedHooks.get("agent.open.before")({ request: untrusted }, { paseo: scoped });
+    await restarted.hooks.get("agent.open.before")({ request: untrusted }, { paseo: scoped });
     assert.equal(untrusted.mcpServers, undefined);
     const recovered = request(created, tags, { cwd: botCwd, workspaceId, provider: "codex", reason: "resume" });
-    await restartedHooks.get("agent.open.before")({ request: recovered }, { paseo: scoped });
+    await restarted.hooks.get("agent.open.before")({ request: recovered }, { paseo: scoped });
     assert.deepEqual(Object.values(recovered.mcpServers), [server.connection]);
   });
 
   await t.test("a persisted successor keeps its verified secondary MCP access read-only", async () => {
     const { bot } = await rpc({ op: "create", profile: { name: "MCP successor" } }, { paseo });
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     const workspaceId = "verified-workspace";
     const botCwd = store.workspace(bot.id);
     await store.bind(bot.id, "archived-main", true, workspaceId);
@@ -1757,14 +1707,13 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     } }, { paseo });
     await store.bind(bot.id, "verified-tab", false);
     const tags = { "personal-assistants.bot-id": bot.id };
-    const resumed = request("verified-tab", tags, { cwd: botCwd, workspaceId, provider: "codex", reason: "resume" });
-    await open({ request: resumed }, { paseo });
+    const resumed = await openChat("verified-tab", tags, { cwd: botCwd, workspaceId, provider: "codex", reason: "resume" });
     assert.deepEqual(Object.values(resumed.mcpServers), [server.connection]);
-    const tool = resumed.tools.find(({ name }) => name === "bot_mcp");
+    const tool = findTool(resumed, "bot_mcp");
     const agent = { id: "verified-tab", cwd: botCwd, workspaceId, metadata: tags, background: false };
     assert.equal((await tool.execute({ change: { action: "delete", id: server.id, version: server.version } },
       { agent, paseo })).text, "MCP_READ_ONLY");
-    const tasks = resumed.tools.find(({ name }) => name === "bot_tasks");
+    const tasks = findTool(resumed, "bot_tasks");
     const mail = await tasks.execute({ change: { action: "prepare_mail_event", prompt: "Summarize new mail", filters: [] } },
       { agent, paseo });
     assert.equal(mail.structuredContent?.status, "pending", mail.text);
@@ -1773,17 +1722,16 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
       id: agent.id,
       refresh: async () => ({ agent }),
       reload: async () => {
-        const reloaded = request(agent.id, tags, { cwd: botCwd, workspaceId, provider: "codex", reason: reopenReason });
-        await open({ request: reloaded }, { paseo });
+        const reloaded = await openChat(agent.id, tags, { cwd: botCwd, workspaceId, provider: "codex", reason: reopenReason });
         assert.deepEqual(Object.values(reloaded.mcpServers), [server.connection]);
         return { agent };
       },
     }) } };
-    const connect = resumed.tools.find(({ name }) => name === "bot_connect");
+    const connect = findTool(resumed, "bot_connect");
     scoped.workspaces = { ref: () => ({ refresh: async () => ({
       id: workspaceId, background: true, projectRootPath: root, workspaceDirectory: botCwd,
     }) }) };
-    const proposal = await connect.execute({ app: "minutes", action: "meeting_start", task: "Start a meeting" },
+    const proposal = await connect.execute(meetingRequest,
       { agent, paseo: scoped, signal: new AbortController().signal });
     assert.ok(!proposal.isError, proposal.text);
     for (const reason of ["refresh", "resume"]) {
@@ -1804,86 +1752,53 @@ test("only the Bot's bound or pending Agent receives its prompt and tools", asyn
     ]) {
       await open({ request: untrusted }, { paseo });
       assert.equal(untrusted.mcpServers, undefined);
-      assert.ok(!untrusted.tools.some(({ name }) => name === "bot_mcp"));
+      assert.ok(!findTool(untrusted, "bot_mcp"));
     }
   });
 
   await t.test("retrying open after a failed chat creation uses a fresh idempotency key and validates saved mode", async () => {
     const { bot } = await rpc({ op: "create", profile: { name: "Retryable bot" } }, { paseo });
-    const store = createStore(join(root, ".."), false);
+    const store = createStore(dataDir, false);
     const botCwd = store.workspace(bot.id);
 
-    const seenKeys = new Map();
     const keys = [];
-    const createdAgents = new Map();
-    let attempts = 0;
+    const createdAgents = [];
+    const snapshot = { id: "wks-retry", background: true, title: "Bot", projectRootPath: root, workspaceDirectory: botCwd };
     const retryWorkspace = {
-      id: "wks-retry",
-      agents: {
-        async create(input) {
-          attempts++;
-          keys.push(input.idempotencyKey);
-          const fingerprint = JSON.stringify({ agentId: input.agentId, config: input.config });
-          const previous = seenKeys.get(input.idempotencyKey);
-          if (previous !== undefined && previous !== fingerprint) {
-            throw new Error("agent_request_key_conflict");
-          }
-          seenKeys.set(input.idempotencyKey, fingerprint);
-          createdAgents.set(input.agentId, {
-            id: input.agentId,
-            cwd: botCwd,
-            workspaceId: retryWorkspace.id,
-            background: false,
-            parentAgentId: null,
-            metadata: input.metadata,
-            status: attempts === 1 ? "error" : "idle",
-            createdAt: new Date(attempts).toISOString(),
-          });
-          if (attempts === 1) throw new Error("Simulated creation failure");
-          return { id: input.agentId, address: { serverId: "self" } };
-        },
-      },
+      id: snapshot.id,
+      refresh: async () => snapshot,
+      agents: { async create({ idempotencyKey, agentId, metadata }) {
+        keys.push(idempotencyKey);
+        createdAgents.push({
+          id: agentId, cwd: botCwd, workspaceId: snapshot.id, background: false, parentAgentId: null, metadata,
+          status: keys.length === 1 ? "error" : "idle", createdAt: new Date(keys.length).toISOString(),
+        });
+        if (keys.length === 1) throw new Error("Simulated creation failure");
+        return { id: agentId, address: { serverId: "self" } };
+      } },
     };
     const retryPaseo = {
       ...paseo,
-      providers: {
-        ...paseo.providers,
-        listModes: async () => ({ modes: [] }),
-      },
-      workspaces: {
-        ...paseo.workspaces,
-        list: async () => ({ entries: [{ id: retryWorkspace.id, background: true, title: "Bot", projectRootPath: root, workspaceDirectory: botCwd }] }),
-        ref: () => ({
-          ...retryWorkspace,
-          refresh: async () => ({ id: retryWorkspace.id, background: true, title: "Bot", projectRootPath: root, workspaceDirectory: botCwd }),
-        }),
-        create: async () => retryWorkspace,
-      },
-      agents: {
-        ...paseo.agents,
-        list: async () => ({ entries: Array.from(createdAgents.values(), (agent) => ({ agent })) }),
-        ref: (id) => ({
-          ...paseo.agents.ref(id),
-          address: { serverId: "self" },
-          refresh: async () => ({ agent: createdAgents.get(id) }),
-        }),
-      },
+      providers: { ...paseo.providers, listModes: async () => ({ modes: [] }) },
+      workspaces: { ...paseo.workspaces, list: async () => ({ entries: [snapshot] }),
+        ref: () => retryWorkspace, create: async () => retryWorkspace },
+      agents: sessionAgents(createdAgents),
     };
+    const tryOpen = () => rpc({ op: "open", id: bot.id }, { paseo: retryPaseo });
 
     // Unsupported saved mode fails cleanly with BOT_MODE_UNAVAILABLE before calling create().
     await store.update(bot.id, { agentConfig: { provider: "codex", model: "model", modeId: "default" } });
-    const invalidMode = await rpc({ op: "open", id: bot.id }, { paseo: retryPaseo });
-    assert.equal(invalidMode.error, "BOT_MODE_UNAVAILABLE");
-    assert.equal(attempts, 0);
+    assert.equal((await tryOpen()).error, "BOT_MODE_UNAVAILABLE");
+    assert.equal(keys.length, 0);
 
     // Clearing the invalid mode lets open proceed; a transient creation failure does not poison retries.
     await store.update(bot.id, { agentConfig: { provider: "codex", model: "model" } });
-    const first = await rpc({ op: "open", id: bot.id }, { paseo: retryPaseo });
-    assert.equal(first.error, "OPERATION_FAILED");
-    const second = await rpc({ op: "open", id: bot.id }, { paseo: retryPaseo });
+    assert.equal((await tryOpen()).error, "OPERATION_FAILED");
+    const second = await tryOpen();
     assert.equal(second.error, undefined);
     assert.ok(second.agent?.id);
     assert.equal(keys.length, 2);
+    assert.ok(keys.every(Boolean));
     assert.notEqual(keys[0], keys[1]);
     assert.equal((await store.get(bot.id)).agentId, second.agent.id);
   });

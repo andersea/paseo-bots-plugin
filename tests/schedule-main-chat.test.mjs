@@ -1,39 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
+import { loadPlugin, pluginHost } from "./fixtures/agent-host.mjs";
 import { createScheduleReportStore } from "../server/schedule-reports.ts";
 import { createStore } from "../server/store.ts";
 
-const repo = new URL("../", import.meta.url).href;
-const loader = registerHooks({ resolve(specifier, context, next) {
-  if (specifier === "./server/schedules") {
-    const source = `export * from "${repo}server/schedules.ts";
-      export const localDaemon = () => work => work({ scheduleList: async () => ({ schedules: [] }),
-        scheduleInspect: async () => ({ schedule: { runs: [{ id: "one", agentId: "one" }, { id: "two", agentId: "two" }] } }) });`;
-    return { shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(source) };
-  }
-  return next(context.parentURL?.startsWith(repo) && !context.parentURL.includes("/node_modules/") &&
-    specifier.startsWith(".") && !extname(specifier) ? specifier + ".ts" : specifier, context);
+const { default: contribute } = await loadPlugin({ scheduler: {
+  scheduleList: async () => ({ schedules: [] }),
+  scheduleInspect: async () => ({ schedule: { runs: [{ id: "one", agentId: "one" }, { id: "two", agentId: "two" }] } }),
 } });
-const { default: contribute } = await import("../index.server.ts");
-loader.deregister();
 
 for (const scenario of ["current", "archived", "deleted", "successor", "private", "background", "foreign", "legacy", "lost reply", "unowned", "forged"]) {
   test("scheduled results with main chat " + scenario, async (t) => {
-    const home = await realpath(await mkdtemp(join(tmpdir(), "bot-report-")));
-    t.after(() => rm(home, { recursive: true, force: true, maxRetries: 3 }));
-    const prior = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = home;
-    t.after(() => { if (prior) process.env.PASEO_HOME = prior; else delete process.env.PASEO_HOME; });
-    const hooks = new Map();
-    const handlers = new Map();
-    t.after(contribute({
-      registerSettings: () => ({ read: async () => ({ status: "ready", values: {} }) }),
-      addHook: (name, handler) => hooks.set(name, handler), handle: (contract, handler) => handlers.set(contract.name, handler),
-    }));
+    const { home, start } = await pluginHost(t);
+    const { hooks, handlers } = start(contribute);
     const root = join(home, "plugin-data", "personal-assistants");
     const store = createStore(root, false);
     const bot = await store.create({ name: "Reports" });

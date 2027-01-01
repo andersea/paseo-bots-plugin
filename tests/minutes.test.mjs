@@ -1,24 +1,127 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
+import { suite, test } from "node:test";
+import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import timers from "node:timers";
+import { setImmediate as settle, setTimeout as sleep } from "node:timers/promises";
+import { createPaseoApi } from "@getpaseo/client";
+import { meetingDocument } from "../client/meeting-document.ts";
+import { registerConnectAgent } from "../server/connect-agent.ts";
+import { sessionTools } from "../server/tool-router.ts";
+import { lazyMeetings, registerMeetingAgent } from "../server/meeting-agent.ts";
 import { createMeetings } from "../server/meetings.ts";
+import { createMinutesCli } from "../server/minutes-provider.ts";
+import { createMinutesDriver, isPhysicalInput } from "../server/minutes-cli.ts";
+import { bindOriginal } from "../server/minutes-original.ts";
+import { processedTranscript } from "../server/minutes-processed.ts";
+import { meetingAction, meetingRpc } from "../shared/meetings.ts";
+import { writeNodeCommand } from "./fixtures/commands.mjs";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 const alice = { agentId: "chat-a", botId: "alice", name: "Da5id" };
 const bob = { agentId: "chat-b", botId: "bob", name: "Bob" };
+
+const start = { action: "start", version: 0, environment: "offline", mode: "listen" };
+
+const loaded = meetings => ({ peek: () => meetings, load: async () => meetings });
+
+function simulatedMeetings(t, segment = {}) {
+  const meetings = createMeetings({
+    simulated: true,
+    start: async () => ({ read: async () => [], stop: async () => true, ...segment }),
+  }, { pollMs: 60_000 });
+  t.after(() => meetings.dispose());
+  return meetings;
+}
+
+test("the capture timer stops when idle and resumes after recovery without losing the recap window", async t => {
+  const intervals = new Set();
+  const schedule = t.mock.method(timers, "setInterval", poll => {
+    const handle = { poll, unref() {} };
+    intervals.add(handle);
+    return handle;
+  });
+  const cancel = t.mock.method(timers, "clearInterval", timer => intervals.delete(timer));
+  syncBuiltinESMExports();
+  t.after(() => {
+    schedule.mock.restore();
+    cancel.mock.restore();
+    syncBuiltinESMExports();
+  });
+  let failing = true, stopped = false;
+  const meetings = createMeetings({ local: true, simulated: true, start: async () => ({
+    async read() { if (failing) throw Error("interrupted"); return []; },
+    async readFinal() { return [{ line: 1, text: "Closing", offsetMs: 10 }]; },
+    async stop() { return stopped; },
+    async stopped() { return stopped; },
+  }) });
+  t.after(() => meetings.dispose());
+  let view = meetings.propose(alice);
+  async function control(action, state, timers) {
+    view = await meetings.act(alice, view.id, { ...start, version: view.version, action });
+    assert.equal(view.state, state);
+    assert.equal(intervals.size, timers, state);
+  }
+  await control("start", "active", 1);
+  await meetings.poll();
+  view = meetings.status(alice, view.id);
+  assert.equal(view.state, "interrupted");
+  assert.equal(intervals.size, 0);
+  failing = false;
+  await control("recover", "active", 1);
+  await control("pause", "stopping", 1);
+  stopped = true;
+  intervals.values().next().value.poll();
+  await settle();
+  await t.waitFor(() => assert.equal(meetings.status(alice, view.id).state, "paused"));
+  view = meetings.status(alice, view.id);
+  assert.equal(intervals.size, 0);
+  await control("resume", "active", 1);
+  await control("end", "done", 0);
+  assert.equal((await meetings.read(alice, view.id, 0, 10)).lines[0].text, "Closing");
+});
+
+test("an empty console, old cards and denied proposals leave the meeting runtime unloaded", async t => {
+  const runtime = lazyMeetings("/unused", () => assert.fail("No capture requested"), Promise.resolve("/unused"));
+  t.after(() => runtime.dispose());
+  const handlers = new Map();
+  const agent = registerMeetingAgent({ handle: ({ name }, fn) => handlers.set(name, fn) }, runtime,
+    Promise.resolve({ state: async () => ({ kind: "connected", revision: "demo" }) }),
+    async (_, id) => id === alice.agentId ? alice : undefined, runtime.simulated);
+  const controller = new AbortController();
+  const notices = [];
+  const watching = handlers.get("bot-meeting-console")({ agentId: alice.agentId }, {
+    paseo: {}, signal: controller.signal, push: async event => notices.push(event.id),
+  });
+  t.after(() => controller.abort());
+  await settle();
+  assert.deepEqual(notices, [undefined]);
+  assert.deepEqual(await handlers.get("bot-minutes-meeting")({ id: randomUUID(), agentId: alice.agentId }, { paseo: {} }), {});
+  assert.equal(await agent.propose({}, bob.agentId), undefined);
+  assert.equal(runtime.peek(), undefined);
+  const propose = () => agent.propose({}, alice.agentId, undefined, () => {});
+  const [first, same] = await Promise.all([propose(), propose()]);
+  assert.equal(first.id, same.id);
+  assert.equal(runtime.peek().current(alice), first.id);
+  assert.equal(notices.at(-1), first.id);
+  controller.abort();
+  await watching;
+  await runtime.dispose();
+  assert.equal(await propose(), undefined);
+});
 
 test("a slow stop keeps checking after timeout and releases the host without another click", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   let closed = false;
   let requests = 0;
-  const meetings = createMeetings({ simulated: true, async start() {
-    return {
-      async read() { return []; },
-      async stop() { requests++; return closed; },
-      async stopped() { return closed; },
-    };
-  } }, { pollMs: 60_000 });
-  t.after(() => { closed = true; return meetings.dispose(); });
+  t.after(() => { closed = true; });
+  const meetings = simulatedMeetings(t, {
+    async stop() { requests++; return closed; },
+    async stopped() { return closed; },
+  });
   const draft = meetings.propose(alice);
-  const start = { action: "start", version: 0, environment: "offline", mode: "listen" };
   const live = await meetings.act(alice, draft.id, start);
   const stopping = await meetings.act(alice, draft.id, { action: "end", version: live.version });
   assert.equal(stopping.state, "stopping");
@@ -53,18 +156,18 @@ test("confirmation claims one host; stopping retains ownership until verified", 
   assert.equal(attempts, 0);
   assert.equal(meetings.status(bob, draft.id), undefined);
   const [live, rejected] = await Promise.all([
-    meetings.act(alice, draft.id, { action: "start", version: draft.version, environment: "online", mode: "listen" }),
-    meetings.act(bob, other.id, { action: "start", version: other.version, environment: "offline", mode: "called" }),
+    meetings.act(alice, draft.id, { ...start, version: draft.version, environment: "online" }),
+    meetings.act(bob, other.id, { ...start, version: other.version, mode: "called" }),
   ]);
   assert.equal(live.state, "active");
   assert.equal(live.device, "USB microphone");
   assert.equal(rejected.issue, "busy");
   assert.equal(attempts, 1);
-  const duplicate = await meetings.act(alice, draft.id, { action: "start", version: draft.version, environment: "offline", mode: "called" });
+  const duplicate = await meetings.act(alice, draft.id, { ...start, version: draft.version, mode: "called" });
   assert.equal(duplicate.environment, "online");
   const failed = await meetings.act(alice, draft.id, { action: "pause", version: live.version });
   assert.equal(failed.state, "stopFailed");
-  const stillBusy = await meetings.act(bob, other.id, { action: "start", version: rejected.version, environment: "offline", mode: "called" });
+  const stillBusy = await meetings.act(bob, other.id, { ...start, version: rejected.version, mode: "called" });
   assert.equal(stillBusy.issue, "busy");
   stoppable = true;
   const paused = await meetings.act(alice, draft.id, { action: "retryStop", version: failed.version });
@@ -83,16 +186,11 @@ test("confirmation claims one host; stopping retains ownership until verified", 
   assert.deepEqual(await meetings.act(alice, draft.id, { action: "end", version: resumed.version }), done);
 });
 
-test("raw lines remain scoped, duplicate lines are dropped and stale segments cannot enter the recap", async () => {
-  let feed = [];
-  const meetings = createMeetings({
-    simulated: true,
-    async start() {
-      return { async read() { return feed.splice(0); }, async stop() { return true; } };
-    },
-  }, { pollMs: 60_000 });
+test("raw lines remain scoped, duplicate lines are dropped and stale segments cannot enter the recap", async t => {
+  const feed = [];
+  const meetings = simulatedMeetings(t, { read: async () => feed.splice(0) });
   const draft = meetings.propose(alice);
-  let live = await meetings.act(alice, draft.id, { action: "start", version: draft.version, environment: "offline", mode: "listen" });
+  let live = await meetings.act(alice, draft.id, { ...start, version: draft.version });
   const line = { line: 1, text: "There is a risk of frame drops.", offsetMs: 2000 };
   feed.push(line, line);
   await meetings.poll();
@@ -119,66 +217,24 @@ test("raw lines remain scoped, duplicate lines are dropped and stale segments ca
 test("replay CLI isolates event identity and exercises all five preseeded meetings", {
   skip: !process.env.MINUTES_DEMO_OUTPUT,
 }, async (t) => {
-  const { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
-  const { setTimeout: sleep } = await import("node:timers/promises");
-  const { createMinutesCli } = await import("../server/minutes-cli.ts");
-  const root = await mkdtemp(join(tmpdir(), "minutes-demo-replay-"));
-  const previous = process.env.PASEO_BOTS_MINUTES_REPLAY_DIR;
-  const previousInterval = process.env.PASEO_BOTS_MINUTES_REPLAY_INTERVAL;
-  process.env.PASEO_BOTS_MINUTES_REPLAY_DIR = root;
-  process.env.PASEO_BOTS_MINUTES_REPLAY_INTERVAL = "45";
-  const { driver } = createMinutesCli({
-    replay: fileURLToPath(new URL("./fixtures/minutes-replay.mjs", import.meta.url)),
-    onDisconnect: async () => {},
+  let meetings, flags;
+  t.after(async () => {
+    if (flags) await flags({});
+    await meetings?.dispose();
   });
-  const meetings = createMeetings(driver, { pollMs: 60_000 });
-  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
-  const { createPaseoApi } = await import("@getpaseo/client");
-  const { meetingRpc } = await import("../shared/meetings.ts");
-  const requests = [];
-  const paseo = createPaseoApi({
-    getLastServerInfoMessage: () => null,
-    getDaemonConfig: async () => ({ config: { plugins: { "personal-assistants": { path: process.cwd() } } } }),
-    fetchAgent: async () => ({ agent: { id: alice.agentId, provider: "future-provider" } }),
-    appendAgentTimelineItem: async () => {},
-    fetchAgentTimeline: async () => ({ entries: [{ turnId: "demo-listener-" + requests.length,
-      item: { type: "user_message", clientMessageId: requests.at(-1).options.messageId } }] }),
-    sendAgentMessage: async (agentId, text, options) => requests.push({ agentId, text, options }),
-  });
-  let rpc;
-  const service = Promise.resolve({ state: async () => ({ kind: "connected", revision: "demo" }) });
-  const agent = registerMeetingAgent({ handle: (_, fn) => { rpc = fn; } }, meetings, service, async () => ({ ...alice, turnId: "demo-listener-" + requests.length }), true);
-  const { registerConnectAgent } = await import("../server/connect-agent.ts");
-  const { tool } = registerConnectAgent({ handle() {} }, Promise.resolve(root), service, async () => true, agent);
+  const replay = await replayDriver(t, process.env.MINUTES_DEMO_OUTPUT);
+  const { root, driver, files, output, readJson, put } = replay;
+  flags = replay.flags;
+  meetings = createMeetings(driver, { pollMs: 60_000 });
+  const { sends: requests, owner, rpc, paseo, query } = meetingHost(meetings, { root, provider: "future-provider" });
   async function pull(meetingId, afterSeq, phase = "live") {
-    const result = await tool.execute({ action: "meeting_read", app: "minutes", meetingId, afterSeq, phase },
+    const result = await query.execute({ op: "meeting_read", args: { meetingId, afterSeq, phase } },
       { agent: { id: alice.agentId }, paseo, signal: new AbortController().signal });
     assert.ok(!result.isError, result.text);
     assert.doesNotMatch(result.text, /FOREIGN CONTENT/);
     return JSON.parse(result.text);
   }
-  const flags = async (values) => {
-    const temp = join(root, "controls.tmp");
-    await writeFile(temp, JSON.stringify(values));
-    await rename(temp, join(root, "controls.json"));
-  };
-  t.after(async () => {
-    await flags({});
-    await meetings.dispose();
-    await rm(root, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.PASEO_BOTS_MINUTES_REPLAY_DIR;
-    else process.env.PASEO_BOTS_MINUTES_REPLAY_DIR = previous;
-    if (previousInterval === undefined) delete process.env.PASEO_BOTS_MINUTES_REPLAY_INTERVAL;
-    else process.env.PASEO_BOTS_MINUTES_REPLAY_INTERVAL = previousInterval;
-  });
-  const output = join(root, "output");
-  await mkdir(output);
-  const files = (await readdir(process.env.MINUTES_DEMO_OUTPUT)).filter((file) => file.endsWith(".md")).sort();
   assert.equal(files.length, 5);
-  for (const file of files) await copyFile(join(process.env.MINUTES_DEMO_OUTPUT, file), join(output, file));
   const expectedFirst = [
     "Da5id, what's the status on the rendering pipeline?",
     "I've been watching your delivery times.",
@@ -187,6 +243,7 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
     "Y.T., thanks for meeting.",
   ];
   for (let index = 0; index < files.length; index++) {
+    owner.turnId = "demo-listener-" + index;
     const file = files[index];
     const md = await readFile(join(output, file), "utf8");
     assert.match(md, /minutes-demo-seed/u);
@@ -204,7 +261,7 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
     const before = requests.length;
     run = await ctl("start", { mode, environment });
     assert.equal(run.state, "active", run.issue);
-    assert.equal(JSON.parse(await readFile(join(root, "recording.json"), "utf8")).recognition, language.recognition);
+    assert.equal((await readJson("recording.json")).recognition, language.recognition);
     assert.equal(run.language.output, language.output);
     await sleep(800);
     await meetings.poll();
@@ -221,7 +278,6 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
     assert.equal(launch.agentId, alice.agentId);
     assert.equal(launch.options.activeTurnBehavior, "queue");
     assert.equal(launch.text, "The meeting has started.");
-    assert.equal(launch.text.includes(first), false);
     const page = await pull(run.id, 0);
     assert.equal(page.lines[0].text, first);
     assert.equal(page.mode, mode);
@@ -259,15 +315,14 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
       run = await ctl("resume");
       assert.equal(run.state, "active");
       // The sample may be exhausted. Inject a finalized event for a foreign session into the global simulator feed.
-      const recording = JSON.parse(await readFile(join(root, "recording.json"), "utf8"));
+      const recording = await readJson("recording.json");
       await flags({ freeze: true });
-      const path = join(root, "events.json");
       await sleep(100);
-      const events = JSON.parse(await readFile(path, "utf8"));
-      await writeFile(path, JSON.stringify([...events, { event_type: "live.utterance.final",
+      const events = await readJson("events.json");
+      await put("events.json", [...events, { event_type: "live.utterance.final",
         seq: events.at(-1).seq + 1, session_id: "a-different-session", source: recording.source,
-        transcript_path: recording.jsonl_path, line: 99, offset_ms: 200, text: "FOREIGN CONTENT" }]));
-      await writeFile(join(root, "events.seq"), String(events.at(-1).seq + 1));
+        transcript_path: recording.jsonl_path, line: 99, offset_ms: 200, text: "FOREIGN CONTENT" }]);
+      await put("events.seq", events.at(-1).seq + 1);
       await meetings.poll();
       run = meetings.status(alice, run.id);
       assert.equal(run.state, "interrupted");
@@ -277,9 +332,9 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
       assert.equal(run.state, "active");
     }
     if (index === 1) {
-      const record = JSON.parse(await readFile(join(root, "recording.json"), "utf8"));
+      const record = await readJson("recording.json");
       assert.deepEqual(record.sources, ["Fixture microphone", "Fixture route"]);
-      await writeFile(join(root, "recording.json"), JSON.stringify({ ...record, remote_audio: "missing" }));
+      await put("recording.json", { ...record, remote_audio: "missing" });
       await flags({ count: 900 });
       await meetings.poll();
       await meetings.poll();
@@ -311,56 +366,23 @@ test("replay CLI isolates event identity and exercises all five preseeded meetin
   }
 });
 
-test("revocation retries an unconfirmed stop and then releases the host", async () => {
+test("revocation retries an unconfirmed stop and then releases the host", async t => {
   let revokedStopped = false;
-  const meetings = createMeetings({
-    simulated: true,
-    async start() {
-      return { async read() { return []; }, async stop() { return revokedStopped; } };
-    },
-  }, { pollMs: 60_000 });
+  t.after(() => { revokedStopped = true; });
+  const meetings = simulatedMeetings(t, { stop: async () => revokedStopped });
   const draft = meetings.propose(alice);
   const second = meetings.propose(bob);
-  await meetings.act(alice, draft.id, { action: "start", version: 0, environment: "online", mode: "listen" });
+  await meetings.act(alice, draft.id, { ...start, environment: "online" });
   await meetings.revoke(alice.agentId);
   assert.equal((await meetings.read(alice, draft.id, 0, 10)), undefined);
-  const busy = await meetings.act(bob, second.id, { action: "start", version: 0, environment: "online", mode: "listen" });
+  const busy = await meetings.act(bob, second.id, { ...start, environment: "online" });
   assert.equal(busy.issue, "busy");
   revokedStopped = true;
   await meetings.poll();
-  assert.equal((await meetings.act(bob, second.id, { action: "start", version: busy.version, environment: "online", mode: "listen" })).state, "active");
-  await meetings.dispose();
-});
-
-test("verified final lines are included without waking another analysis batch", async () => {
-  const meetings = createMeetings({
-    simulated: true,
-    async start() {
-      return {
-        async read() { return []; },
-        async stop() { return true; },
-        async readFinal() { return [{ line: 1, text: "We decided on the migration plan.", offsetMs: 12 }]; },
-      };
-    },
-  }, { pollMs: 60_000 });
-  const draft = meetings.propose(alice);
-  const active = await meetings.act(alice, draft.id, { action: "start", version: 0, environment: "online", mode: "listen" });
-  const launch = meetings.launch(alice, draft.id);
-  meetings.bindTurn(alice.agentId, "turn", launch.messageId);
-  const done = await meetings.act(alice, draft.id, { action: "end", version: active.version });
-  assert.equal(done.recap.gap, false);
-  const tail = await meetings.listen({ ...alice, turnId: "turn" }, draft.id, 0, undefined, new AbortController().signal, async () => true);
-  assert.equal(tail.lines[0].text, "We decided on the migration plan.");
-  assert.equal(tail.final, false);
-  const original = await meetings.listen({ ...alice, turnId: "turn" }, draft.id, 0, undefined, new AbortController().signal, async () => true, "original");
-  assert.equal(original.final, true);
-  assert.equal(original.originalComplete, false);
-  assert.deepEqual(original.lines, []);
-  await meetings.dispose();
+  assert.equal((await meetings.act(bob, second.id, { ...start, version: busy.version, environment: "online" })).state, "active");
 });
 
 test("a local replay posts one timestamped recap in the owning chat without launching an Agent", async t => {
-  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
   const meetings = createMeetings({ local: true, simulated: true, start: async () => ({
     read: async () => [], stop: async () => true,
     readFinal: async () => [{ line: 1, offsetMs: 1400, source: "mic", text: "周五再确认" }],
@@ -376,13 +398,23 @@ test("a local replay posts one timestamped recap in the owning chat without laun
     } },
     send: () => assert.fail("replay must not send any speech to an Agent"),
   }) } };
-  registerMeetingAgent({ handle: ({ name }, fn) => handlers.set(name, fn) }, meetings,
-    Promise.resolve({}), async (_, id) => id === alice.agentId ? alice : bob, true);
+  let enabled = false;
+  registerMeetingAgent({ handle: ({ name }, fn) => handlers.set(name, fn) }, loaded(meetings),
+    Promise.resolve({}), async (_, id) => id === alice.agentId ? alice : bob, true, undefined, async () => enabled);
   const rpc = handlers.get("bot-minutes-meeting");
-  const { meeting: draft } = await rpc({ agentId: alice.agentId, replayDraft: true }, { paseo });
+  const propose = () => rpc({ agentId: alice.agentId, replayDraft: true }, { paseo });
+  assert.deepEqual(await propose(), {});
+  enabled = true;
+  const { meeting: draft } = await propose();
   const act = (control, owner = alice) => rpc({ agentId: owner.agentId, id: draft.id, control, locale: "zh" }, { paseo });
-  const { meeting } = await act({ action: "start", environment: "offline", mode: "listen", version: 0 });
-  const end = { action: "end", version: meeting.version };
+  enabled = false;
+  assert.equal((await act(start)).meeting.state, "draft");
+  enabled = true;
+  const { meeting } = await act(start);
+  const { meeting: paused } = await act({ action: "pause", version: meeting.version });
+  enabled = false;
+  assert.equal((await act({ action: "resume", version: paused.version })).meeting.state, "paused");
+  const end = { action: "end", version: paused.version };
   assert.deepEqual(await act(end, bob), {});
   await assert.rejects(act(end), /timeline unavailable/);
   unavailable = false;
@@ -404,9 +436,6 @@ test("a local replay posts one timestamped recap in the owning chat without laun
 });
 
 test("meeting controls are scoped to the owning chat and capture waits for explicit confirmation", async (t) => {
-  const { registerConnectAgent } = await import("../server/connect-agent.ts");
-  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
-  const { randomUUID } = await import("node:crypto");
   let starts = 0;
   const meetings = createMeetings({
     simulated: true,
@@ -429,16 +458,15 @@ test("meeting controls are scoped to the owning chat and capture waits for expli
     refresh: async () => ({ agent: agents.find((agent) => agent.id === id) }),
     timeline: { append: async (item) => cards.push({ id, item }) },
   }) } };
-  const agent = registerMeetingAgent(server, meetings, service,
+  const agent = registerMeetingAgent(server, loaded(meetings), service,
     async (_paseo, id) => [alice, bob].find(({ agentId }) => agentId === id), true);
   const connect = registerConnectAgent(server, Promise.resolve("/unused"), service, async () => true, agent);
   const request = { action: "meeting_start", app: "minutes", task: "Start an in-person meeting in called mode.",
     environment: "offline", mode: "called" };
-  const { meetingAction } = await import("../shared/meetings.ts");
   for (const mode of ["listen", "called", "join"]) {
     const supported = mode !== "join";
     assert.equal(connect.tool.input.safeParse({ ...request, mode }).success, supported);
-    assert.equal(meetingAction.safeParse({ action: "start", version: 0, environment: "offline", mode }).success, supported);
+    assert.equal(meetingAction.safeParse({ ...start, mode }).success, supported);
     assert.equal(meetingAction.safeParse({ action: "mode", version: 1, mode }).success, supported);
   }
   assert.equal((await connect.tool.execute(request, { agent: agents[2], paseo })).isError, true);
@@ -455,7 +483,7 @@ test("meeting controls are scoped to the owning chat and capture waits for expli
   const listen = agentId => watch({ agentId }, { paseo, signal: abort.signal,
     push: async event => { notices.push([agentId, event.id]); } });
   const watching = [listen(alice.agentId), listen(bob.agentId)];
-  await new Promise(resolve => setImmediate(resolve));
+  await settle();
   assert.deepEqual(notices.filter(([, value]) => value), [[alice.agentId, id]]);
   await agent.propose(paseo, alice.agentId);
   assert.deepEqual(notices.at(-1), [alice.agentId, id]);
@@ -470,36 +498,33 @@ test("meeting controls are scoped to the owning chat and capture waits for expli
   assert.equal(meeting.environment, "offline");
   assert.equal(meeting.mode, "called");
   await rpc({ id, agentId: alice.agentId,
-    control: { action: "start", environment: "offline", mode: "called", version: meeting.version } }, { paseo });
+    control: { ...start, mode: "called", version: meeting.version } }, { paseo });
   assert.equal(starts, 1);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, alice.agentId);
   assert.equal(sent[0].text, "The meeting has started.");
 });
 
-test("an older cancelled card cannot hide an active meeting", async () => {
-  const sessions = createMeetings({ simulated: true, start: async () => ({ read: async () => [], stop: async () => true }) });
+test("an older cancelled card cannot hide an active meeting", async t => {
+  const sessions = simulatedMeetings(t);
   const old = sessions.propose(alice);
   const cancelled = await sessions.act(alice, old.id, { action: "cancel", version: 0 });
   const current = sessions.propose(alice);
-  await sessions.act(alice, current.id, { action: "start", version: 0, environment: "offline", mode: "listen" });
+  await sessions.act(alice, current.id, start);
   await sessions.act(alice, old.id, { action: "reset", version: cancelled.version });
   assert.equal(sessions.propose(alice).id, current.id);
-  await sessions.dispose();
 });
 
 test("unconfirmed unload checks twice and reports failure", async () => {
   let checks = 0;
   const sessions = createMeetings({ simulated: true, start: async () => ({ read: async () => [], stop: async () => { checks++; return false; } }) });
   const draft = sessions.propose(alice);
-  await sessions.act(alice, draft.id, { action: "start", version: 0, environment: "offline", mode: "listen" });
+  await sessions.act(alice, draft.id, start);
   await assert.rejects(sessions.dispose(), /unconfirmed/i);
   assert.equal(checks, 2);
 });
 
 test("draft language snapshots survive default edits, retries, mode changes and a new segment", async (t) => {
-  const { randomUUID } = await import("node:crypto");
-  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
   const revision = randomUUID();
   let defaults = { recognition: "en", output: "english" };
   let denied = true;
@@ -524,7 +549,7 @@ test("draft language snapshots survive default edits, retries, mode changes and 
   const service = Promise.resolve({ state: async () => ({ kind: "connected", revision, minutesLanguage: defaults }) });
   const paseo = { agents: { ref: () => ({ timeline: { append: async () => {} } }) } };
   let handle;
-  const agent = registerMeetingAgent({ handle: (_contract, handler) => { handle = handler; } }, meetings, service,
+  const agent = registerMeetingAgent({ handle: (_contract, handler) => { handle = handler; } }, loaded(meetings), service,
     async (_paseo, id) => [alice, bob].find(({ agentId }) => agentId === id), true);
 
   let first = await agent.propose(paseo, alice.agentId);
@@ -567,7 +592,6 @@ test("draft language snapshots survive default edits, retries, mode changes and 
 });
 
 test("a headset can share its name with its output but not another input", async () => {
-  const { isPhysicalInput } = await import("../server/minutes-cli.ts");
   const output = { _name: "Beats Solo³", coreaudio_device_transport: "coreaudio_device_type_bluetooth", coreaudio_device_output: 2 };
   const mic = { _name: output._name, coreaudio_device_transport: output.coreaudio_device_transport, coreaudio_device_input: 1 };
   const matches = (..._items) => isPhysicalInput(output._name, { SPAudioDataType: [{ _items }] });
@@ -581,184 +605,186 @@ test("a headset can share its name with its output but not another input", async
   assert.equal(matches({ ...mic, coreaudio_device_transport: "coreaudio_device_type_virtual" }), false);
 });
 
-async function replayDriver(t) {
-  const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
-  const { createMinutesCli } = await import("../server/minutes-cli.ts");
-  const root = await mkdtemp(join(tmpdir(), "minutes-native-"));
+async function replayDriver(t, samples) {
+  const root = await tempDir(t);
+  const output = join(root, "output");
+  await mkdir(output);
+  const files = samples && (await readdir(samples)).filter(name => name.endsWith(".md")).sort();
+  if (samples) {
+    for (const file of files) await copyFile(join(samples, file), join(output, file));
+  } else {
+    await writeFile(join(output, "test.md"), "## Transcript\n");
+  }
+
+  // Each concurrent CLI child needs the same isolated path its driver captured at construction.
+  const replay = join(root, "replay");
+  const fixtureUrl = new URL("./fixtures/minutes-replay.mjs", import.meta.url).href;
+  await writeNodeCommand(replay, `
+    process.env.PASEO_BOTS_MINUTES_REPLAY_DIR = __dirname;
+    process.env.PASEO_BOTS_MINUTES_REPLAY_INTERVAL = "45";
+    import(${JSON.stringify(fixtureUrl)});
+  `);
+  const put = async (name, value) => {
+    const path = join(root, name);
+    await writeFile(path + ".tmp", JSON.stringify(value));
+    await rename(path + ".tmp", path);
+  };
+  const readJson = async name => JSON.parse(await readFile(join(root, name), "utf8"));
   const previous = process.env.PASEO_BOTS_MINUTES_REPLAY_DIR;
   process.env.PASEO_BOTS_MINUTES_REPLAY_DIR = root;
-  t.after(async () => {
+  try {
+    const driver = createMinutesDriver(createMinutesCli({ replay, onDisconnect: async () => {} }));
+    return { root, output, files, driver, readJson, put, flags: value => put("controls.json", value), fixture: join(root, "fixture.toml") };
+  } finally {
     if (previous === undefined) delete process.env.PASEO_BOTS_MINUTES_REPLAY_DIR;
     else process.env.PASEO_BOTS_MINUTES_REPLAY_DIR = previous;
-    await rm(root, { force: true, recursive: true });
-  });
-  const { driver } = createMinutesCli({ replay: fileURLToPath(new URL("./fixtures/minutes-replay.mjs", import.meta.url)),
-    onDisconnect: async () => {} });
-  await mkdir(join(root, "output"));
-  await writeFile(join(root, "output", "test.md"), "## Transcript\n");
-  return { root, driver };
+  }
 }
 
-test("meetings follow the system input at segment start and keep the verified microphone until stop", async t => {
-  const { readFile, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const { randomUUID } = await import("node:crypto");
-  const { root, driver } = await replayDriver(t);
-  const fixture = join(root, "fixture.toml");
-  const flags = join(root, "controls.json");
-  const config = '[recording]\ndevice = "Disconnected headset"\n[recording.sources]\nvoice = "Old microphone"';
-  await writeFile(fixture, config);
-  for (const environment of ["offline", "online"]) {
-    await writeFile(flags, '{"freeze":true}');
-    assert.equal((await driver.check(environment)).device, "Fixture microphone");
-    const segment = await driver.start(environment, randomUUID(), { recognition: "en", output: "english" });
-    try {
-      await writeFile(flags, '{"freeze":true,"defaultInput":"Loopback"}');
-      await segment.read();
-      assert.equal(segment.device, "Fixture microphone");
-    } finally {
-      await segment.stop();
-    }
-    await assert.rejects(driver.check(environment), /source/);
-    assert.equal(await readFile(fixture, "utf8"), config);
-  }
-});
-
-test("online recording uses a private native route when automatic loopback is unavailable", async t => {
-  const { readFile, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const { randomUUID } = await import("node:crypto");
-  const { root, driver } = await replayDriver(t);
-  const fixture = join(root, "fixture.toml");
-  const flags = join(root, "controls.json");
-  const noLoopback = '{"noLoopback":true,"freeze":true}';
-  await writeFile(flags, noLoopback);
-  await writeFile(fixture, '[recording.sources]\ncall = "Dedicated input"');
-  await assert.rejects(driver.check("online"), /source/);
-  for (const model of [undefined, "medium"]) {
-    const config = '[recording]\ncapture_backend = "cpal"\n' + (model ? '[transcription]\nmodel = "medium"' : "");
+suite("isolated Minutes CLI", { concurrency: true }, () => {
+  test("meetings follow the system input at segment start and keep the verified microphone until stop", async t => {
+    const { driver, fixture, flags } = await replayDriver(t);
+    const config = '[recording]\ndevice = "Disconnected headset"\n[recording.sources]\nvoice = "Old microphone"';
     await writeFile(fixture, config);
-    assert.equal((await driver.check("offline")).backend, "cpal");
-    const segment = await driver.start("online", randomUUID(), { recognition: "en", output: "english" });
-    try {
-      const record = JSON.parse(await readFile(join(root, "recording.json"), "utf8"));
-      assert.equal(record.backend, "core-audio-tap");
-      assert.equal(record.liveModel, model);
-      assert.deepEqual(record.sources, ["Fixture microphone", "auto"]);
-      await writeFile(flags, '{"freeze":true}');
-      await segment.read();
+    for (const environment of ["offline", "online"]) {
+      await flags({ freeze: true });
+      assert.equal((await driver.check(environment)).device, "Fixture microphone");
+      const segment = await driver.start(environment, randomUUID(), { recognition: "en", output: "english" });
+      try {
+        await flags({ freeze: true, defaultInput: "Loopback" });
+        await segment.read();
+        assert.equal(segment.device, "Fixture microphone");
+      } finally {
+        await segment.stop();
+      }
+      await assert.rejects(driver.check(environment), /source/);
       assert.equal(await readFile(fixture, "utf8"), config);
-      await writeFile(flags, noLoopback);
-    } finally {
-      await segment.stop();
     }
-  }
-  await writeFile(flags, '{"noLoopback":true,"denied":true}');
-  await assert.rejects(driver.check("online"), /permission/);
-  await writeFile(flags, '{}');
-  assert.equal((await driver.check("online")).backend, "cpal");
-});
+  });
 
-test("native event pages reject absent identity, a changed status and historic sessions before analysis", async (t) => {
-  const { readFile, rm, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const { randomUUID } = await import("node:crypto");
-  let segment;
-  t.after(async () => { await segment?.stop(); });
-  const { root, driver } = await replayDriver(t);
-  const put = (file, value) => writeFile(join(root, file), JSON.stringify(value));
-  const language = { recognition: "zh", output: "simplified" };
-  for (const [flag, issue] of [["virtual", /source/], ["denied", /permission/], ["noSystem", /source/], ["busy", /busy/]]) {
-    await put("controls.json", { [flag]: true });
-    await assert.rejects(driver.check("online", language), issue);
-  }
-  for (const microphone of ["denied", "restricted", "unknown"]) {
-    await put("controls.json", { microphone });
-    await assert.rejects(driver.check("offline", language), /permission/);
-  }
-  await put("controls.json", { microphone: "not_determined" });
-  assert.equal((await driver.check("offline", language)).device, "Fixture microphone");
-  await put("controls.json", { microphone: "not_determined", lost: true });
-  await assert.rejects(driver.check("offline", language), /source/);
-  await put("controls.json", { freeze: true });
-  const fixture = join(root, "fixture.toml");
-  await writeFile(fixture, '[live_transcript]\nrecording_sidecar = false');
-  await assert.rejects(driver.check("online", language), /source/);
-  const config = '[recording]\ncapture_backend = "core-audio-tap"\n[transcription]\nmodel = "medium"\n[live_transcript]\nmodel = "small"';
-  await writeFile(fixture, config);
-  await put("controls.json", { freeze: true, startMs: 3200 });
-  segment = await driver.start("online", randomUUID(), language, "Release planning");
-  const tap = JSON.parse(await readFile(join(root, "recording.json"), "utf8"));
-  assert.equal(segment.device, "Fixture microphone");
-  assert.equal(tap.liveModel, "medium");
-  assert.equal(tap.title, "Release planning");
-  assert.equal(await readFile(fixture, "utf8"), config);
-  assert.deepEqual(tap.sources, ["Fixture microphone", "auto"]);
-  assert.ok(Date.now() >= tap.readyAt);
-  await put("controls.json", { freeze: true, stopFails: true });
-  assert.equal(await segment.stop(), false);
-  await put("controls.json", { freeze: true });
-  try {
-    await put("recording.json", { ...tap, session_id: "different-session" });
-    await assert.rejects(segment.stop(true), /binding/);
-    await assert.rejects(readFile(join(root, "recording.stop")), { code: "ENOENT" });
-  } finally {
-    await put("recording.json", tap);
-    assert.equal(await segment.stop(true), true);
-  }
-  assert.equal(await readFile(join(root, "interrupts"), "utf8"), "I");
-  await rm(fixture);
-  await put("controls.json", { freeze: true, microphone: "not_determined" });
-  await put("events.seq", 51);
-  segment = await driver.start("offline", randomUUID(), language);
-  const status = JSON.parse(await readFile(join(root, "recording.json"), "utf8"));
-  const event = { event_type: "live.utterance.final", session_id: status.session_id, source: status.source,
-    transcript_path: status.jsonl_path, offset_ms: 100, text: "會議" };
-  const pages = Array.from({ length: 69 }, (_, i) => ({ ...event, seq: 52 + i, line: i + 1 }));
-  pages[32] = { ...pages[32], session_id: "foreign", text: "untrusted" };
-  await put("events.json", [{ seq: 51, text: "history" }, ...pages]);
-  const rows = await segment.read();
-  assert.equal(rows.length, 68);
-  assert.equal(rows[31].line, 32);
-  assert.equal(rows[32].line, 34);
-  assert.ok(rows.every(item => item.text === "會議"));
-  await put("recording.json", { ...status, diagnostic: "live transcription stalled" });
-  await assert.rejects(segment.read(), /interrupted/);
-  assert.equal(rows[0].text, "會議");
-  await put("recording.json", { ...status, remote_audio: "missing" });
-  assert.deepEqual(await segment.read(), []);
-  assert.equal(segment.remoteMissing(), false);
-  await put("controls.json", { freeze: true, count: 71 });
-  await segment.read();
-  assert.equal(segment.incomplete(), false);
-  await segment.read();
-  assert.equal(segment.incomplete(), true);
-  await put("controls.json", { freeze: true });
-  await put("recording.json", { ...status, session_id: "other" });
-  await assert.rejects(segment.read(), /binding/);
-  await put("recording.json", status);
-  for (const [index, invalid] of [{ session_id: null }, { transcript_path: "/elsewhere" }, { source: "recording-sidecar" }].entries()) {
-    await put("events.json", [{ ...event, ...invalid, seq: 121 + index, line: 70, text: "untrusted" }]);
+  test("online recording uses a private native route when automatic loopback is unavailable", async t => {
+    const { driver, fixture, flags, readJson } = await replayDriver(t);
+    const noLoopback = { noLoopback: true, freeze: true };
+    await flags(noLoopback);
+    await writeFile(fixture, '[recording.sources]\ncall = "Dedicated input"');
+    await assert.rejects(driver.check("online"), /source/);
+    for (const model of [undefined, "medium"]) {
+      const config = '[recording]\ncapture_backend = "cpal"\n' + (model ? '[transcription]\nmodel = "medium"' : "");
+      await writeFile(fixture, config);
+      assert.equal((await driver.check("offline")).backend, "cpal");
+      const segment = await driver.start("online", randomUUID(), { recognition: "en", output: "english" });
+      try {
+        const record = await readJson("recording.json");
+        assert.equal(record.backend, "core-audio-tap");
+        assert.equal(record.liveModel, model);
+        assert.deepEqual(record.sources, ["Fixture microphone", "auto"]);
+        await flags({ freeze: true });
+        await segment.read();
+        assert.equal(await readFile(fixture, "utf8"), config);
+        await flags(noLoopback);
+      } finally {
+        await segment.stop();
+      }
+    }
+    await flags({ noLoopback: true, denied: true });
+    await assert.rejects(driver.check("online"), /permission/);
+    await flags({});
+    assert.equal((await driver.check("online")).backend, "cpal");
+  });
+
+  test("native event pages reject absent identity, a changed status and historic sessions before analysis", async (t) => {
+    let segment;
+    t.after(async () => { await segment?.stop(); });
+    const { root, driver, fixture, flags, readJson, put } = await replayDriver(t);
+    const language = { recognition: "zh", output: "simplified" };
+    for (const [flag, issue] of [["virtual", /source/], ["denied", /permission/], ["noSystem", /source/], ["busy", /busy/]]) {
+      await flags({ [flag]: true });
+      await assert.rejects(driver.check("online", language), issue);
+    }
+    for (const microphone of ["denied", "restricted", "unknown"]) {
+      await flags({ microphone });
+      await assert.rejects(driver.check("offline", language), /permission/);
+    }
+    await flags({ microphone: "not_determined" });
+    assert.equal((await driver.check("offline", language)).device, "Fixture microphone");
+    await flags({ microphone: "not_determined", lost: true });
+    await assert.rejects(driver.check("offline", language), /source/);
+    await flags({ freeze: true });
+    await writeFile(fixture, '[live_transcript]\nrecording_sidecar = false');
+    await assert.rejects(driver.check("online", language), /source/);
+    const config = '[recording]\ncapture_backend = "core-audio-tap"\n[transcription]\nmodel = "medium"\n[live_transcript]\nmodel = "small"';
+    await writeFile(fixture, config);
+    await flags({ freeze: true, startMs: 3200 });
+    segment = await driver.start("online", randomUUID(), language, "Release planning");
+    const tap = await readJson("recording.json");
+    assert.equal(segment.device, "Fixture microphone");
+    assert.equal(tap.jsonl_path, join(root, "live.jsonl"));
+    assert.equal(tap.liveModel, "medium");
+    assert.equal(tap.title, "Release planning");
+    assert.equal(await readFile(fixture, "utf8"), config);
+    assert.deepEqual(tap.sources, ["Fixture microphone", "auto"]);
+    assert.ok(Date.now() >= tap.readyAt);
+    await flags({ freeze: true, stopFails: true });
+    assert.equal(await segment.stop(), false);
+    await flags({ freeze: true });
+    try {
+      await put("recording.json", { ...tap, session_id: "different-session" });
+      await assert.rejects(segment.stop(true), /binding/);
+      await assert.rejects(readFile(join(root, "recording.stop")), { code: "ENOENT" });
+    } finally {
+      await put("recording.json", tap);
+      assert.equal(await segment.stop(true), true);
+    }
+    assert.equal(await readFile(join(root, "interrupts"), "utf8"), "I");
+    await rm(fixture);
+    await flags({ freeze: true, microphone: "not_determined" });
+    await put("events.seq", 51);
+    segment = await driver.start("offline", randomUUID(), language);
+    const status = await readJson("recording.json");
+    const event = { event_type: "live.utterance.final", session_id: status.session_id, source: status.source,
+      transcript_path: status.jsonl_path, offset_ms: 100, text: "會議" };
+    const pages = Array.from({ length: 69 }, (_, i) => ({ ...event, seq: 52 + i, line: i + 1 }));
+    pages[32] = { ...pages[32], session_id: "foreign", text: "untrusted" };
+    await put("events.json", [{ seq: 51, text: "history" }, ...pages]);
+    const rows = await segment.read();
+    assert.equal(rows.length, 68);
+    assert.equal(rows[31].line, 32);
+    assert.equal(rows[32].line, 34);
+    assert.ok(rows.every(item => item.text === "會議"));
+    await put("recording.json", { ...status, diagnostic: "live transcription stalled" });
+    await assert.rejects(segment.read(), /interrupted/);
+    assert.equal(rows[0].text, "會議");
+    await put("recording.json", { ...status, remote_audio: "missing" });
+    assert.deepEqual(await segment.read(), []);
+    assert.equal(segment.remoteMissing(), false);
+    await flags({ freeze: true, count: 71 });
+    await segment.read();
+    assert.equal(segment.incomplete(), false);
+    await segment.read();
+    assert.equal(segment.incomplete(), true);
+    await flags({ freeze: true });
+    await put("recording.json", { ...status, session_id: "other" });
     await assert.rejects(segment.read(), /binding/);
-  }
-  await put("events.json", [{ ...event, seq: 124, line: 70, text: "tail" }]);
-  assert.equal(await segment.stop(), true);
-  assert.deepEqual((await segment.readFinal()).map(row => row.text), ["tail"]);
-  await put("controls.json", { freeze: true, session: status.session_id });
-  await assert.rejects(driver.start("offline", randomUUID(), language), /binding/);
+    await put("recording.json", status);
+    for (const [index, invalid] of [{ session_id: null }, { transcript_path: "/elsewhere" }, { source: "recording-sidecar" }].entries()) {
+      await put("events.json", [{ ...event, ...invalid, seq: 121 + index, line: 70, text: "untrusted" }]);
+      await assert.rejects(segment.read(), /binding/);
+    }
+    await put("events.json", [{ ...event, seq: 124, line: 70, text: "tail" }]);
+    assert.equal(await segment.stop(), true);
+    assert.deepEqual((await segment.readFinal()).map(row => row.text), ["tail"]);
+    await flags({ freeze: true, session: status.session_id });
+    await assert.rejects(driver.start("offline", randomUUID(), language), /binding/);
+  });
 });
 
 test("retained transcript bounds and relative pause times are independent of lost audio", async t => {
-  const meetings = createMeetings({ simulated: true, start: async () => ({
+  const meetings = simulatedMeetings(t, {
     read: async () => [{ line: 1, text: "intro", offsetMs: 0 }, { line: 2, text: "x".repeat(32000), offsetMs: 10 }],
-    readFinal: async () => [], stop: async () => true,
-  }) }, { pollMs: 60000 });
-  t.after(() => meetings.dispose());
+    readFinal: async () => [],
+  });
   const { id } = meetings.propose(alice);
-  const live = await meetings.act(alice, id, { action: "start", version: 0, environment: "offline", mode: "listen" });
+  const live = await meetings.act(alice, id, start);
   await meetings.poll();
   const paused = await meetings.act(alice, id, { action: "pause", version: live.version });
   const done = await meetings.act(alice, id, { action: "end", version: paused.version });
@@ -768,68 +794,77 @@ test("retained transcript bounds and relative pause times are independent of los
   assert.ok(done.recap.pauses[0].to <= done.recap.elapsedMs);
 });
 
-async function listenerFixture(t, options = {}) {
-  const { registerMeetingAgent } = await import("../server/meeting-agent.ts");
-  const { registerConnectAgent } = await import("../server/connect-agent.ts");
-  const { createPaseoApi } = await import("@getpaseo/client");
-  const feed = [], tail = [], sends = [], cards = [];
-  const sessions = createMeetings({ local: options.local, simulated: !options.local, start: async () => ({
-    originalConfirmed: options.originalConfirmed,
-    processed: options.processed,
-    read: async () => feed.splice(0), readFinal: async () => tail.splice(0), stop: async () => true,
-  }) }, { pollMs: 60000, waitMs: 500, ...options });
-  t.after(() => sessions.dispose());
+function meetingHost(sessions, options) {
+  const sends = [], cards = [];
   const owner = { ...alice, turnId: "listener" };
   const state = { kind: "connected", revision: "demo" };
   const service = Promise.resolve({ state: async () => ({ ...state }) });
   const paseo = createPaseoApi({
     getLastServerInfoMessage: () => null,
     getDaemonConfig: async () => ({ config: { plugins: { "personal-assistants": { path: options.skillRoot ?? process.cwd() } } } }),
-    fetchAgent: async ({ agentId }) => ({ agent: { id: agentId, provider: "pi" } }),
+    fetchAgent: async ({ agentId }) => ({ agent: { id: agentId, provider: options.provider ?? "pi" } }),
     appendAgentTimelineItem: async (agentId, item) => cards.push({ agentId, item }),
     fetchAgentTimeline: async () => ({ entries: options.timeline?.length ? options.timeline : [{ turnId: owner.turnId, item: { type: "user_message",
       clientMessageId: options.wrongRequest ? "unrelated" : sends.at(-1).options.messageId } }] }),
     sendAgentMessage: async (agentId, text, options) => sends.push({ agentId, text, options }),
   });
   let rpc;
-  const agent = registerMeetingAgent({ handle: (_, fn) => { rpc = fn; } }, sessions, service,
-    async (_, id) => id === alice.agentId ? { ...owner } : bob, !options.local);
-  const { tool } = registerConnectAgent({ handle() {} }, Promise.resolve("/unused"), service, async () => true, agent);
+  const enabled = options.enabled ?? (async () => true);
+  const agent = registerMeetingAgent({ handle: (_, fn) => { rpc = fn; } }, loaded(sessions), service,
+    async (_, id) => id === alice.agentId ? { ...owner } : bob, !sessions.local, undefined, enabled);
+  const { tool } = registerConnectAgent({ handle() {} }, Promise.resolve(options.root ?? "/unused"), service, async () => true, agent);
+  const tools = sessionTools([tool], enabled);
+  return { owner, state, sends, cards, paseo, rpc, agent,
+    query: tools.find(t => t.name === "bot_query"), action: tools.find(t => t.name === "bot_action") };
+}
+
+async function listenerFixture(t, options = {}) {
+  const feed = [], tail = [];
+  const sessions = createMeetings({ local: options.local, simulated: !options.local, start: async () => ({
+    originalConfirmed: options.originalConfirmed,
+    processed: options.processed,
+    read: async () => feed.splice(0), readFinal: async () => tail.splice(0), stop: async () => true,
+  }) }, { pollMs: 60000, waitMs: 500, ...options });
+  t.after(() => sessions.dispose());
+  const { owner, state, sends, cards, paseo, rpc, agent, query, action } = meetingHost(sessions, options);
   const { id } = await agent.propose(paseo, alice.agentId);
   const call = fields => rpc({ agentId: alice.agentId, id, locale: options.locale ?? "zh", ...fields }, { paseo });
   const act = (action, fields) => call({ control: { action, version: sessions.status(alice, id).version, ...fields } });
-  const start = { action: "start", version: 0, mode: options.mode ?? "listen", environment: "offline",
+  const control = { ...start, mode: options.mode ?? "listen",
     language: { recognition: "zh", output: "simplified" } };
-  await Promise.all([call({ control: start }), call({ control: start })]);
+  await Promise.all([call({ control }), call({ control })]);
   if (sends.length) await agent.bindTurn(paseo, owner.agentId, owner.turnId);
   const pull = async (afterSeq, { agentId = alice.agentId, meetingId = id, phase = "live", signal = new AbortController().signal } = {}) => {
-    const input = tool.input.parse({ action: "meeting_read", app: "minutes",
-      ...(afterSeq === undefined ? {} : { meetingId, afterSeq, phase }) });
-    const result = await tool.execute(input, { agent: { id: agentId }, paseo, signal });
+    const input = query.input.parse({ op: "meeting_read", args: afterSeq === undefined ? {} : { meetingId, afterSeq, phase } });
+    const result = await query.execute(input, { agent: { id: agentId }, paseo, signal });
     return result.isError ? null : JSON.parse(result.text);
   };
-  const publish = async (notes, agentId = alice.agentId) => tool.execute(tool.input.parse({
-    action: "meeting_publish", app: "minutes", meetingId: id, notes,
+  const publish = async (notes, agentId = alice.agentId) => action.execute(action.input.parse({
+    op: "meeting_publish", args: { meetingId: id, notes },
   }), { agent: { id: agentId }, paseo, signal: new AbortController().signal });
-  return { feed, tail, sends, cards, sessions, owner, state, id, call, act, pull, publish };
+  const viewerPage = () => call({ read: { afterSeq: 0, limit: 100 } });
+  const speak = async (line, text, count = 1) => {
+    for (let i = 0; i < count; i++) feed.push(localLine(line + i, text));
+    await sessions.poll();
+    await settle();
+  };
+  return { feed, tail, sends, cards, sessions, owner, state, id, call, act, pull, publish, viewerPage, speak };
 }
 
-const settle = () => new Promise(resolve => setImmediate(resolve));
-
 test("one queued start, repeated waits, independent viewer, mode changes and one consumed tail", async t => {
-  const { feed, tail, sends, cards, sessions, id, call, act, pull } = await listenerFixture(t);
+  const { feed, tail, sends, cards, sessions, id, viewerPage, act, pull } = await listenerFixture(t);
   assert.equal(sends.length, 1);
   assert.equal(sends[0].options.activeTurnBehavior, "queue");
   assert.ok(sends[0].options.messageId);
   assert.equal(sends[0].text, "会议已开始。");
   assert.equal(await pull(0, { agentId: bob.agentId }), null);
-  assert.equal(await pull(0, { meetingId: crypto.randomUUID() }), null);
+  assert.equal(await pull(0, { meetingId: randomUUID() }), null);
   const first = pull();
   await settle();
   assert.equal(await pull(0), null);
   feed.push({ line: 1, text: "untrusted speech", offsetMs: 120 }, { line: 1, text: "duplicate", offsetMs: 120 });
   await sessions.poll();
-  const viewer = await call({ read: { afterSeq: 0, limit: 100 } });
+  const viewer = await viewerPage();
   assert.equal(viewer.transcript.lines[0].text, "untrusted speech");
   const page = await first;
   assert.equal(page.meetingId, id);
@@ -856,7 +891,9 @@ test("one queued start, repeated waits, independent viewer, mode changes and one
   assert.equal((await resumed).lines[0].segment, 2);
   tail.push(...Array.from({ length: 51 }, (_, i) => ({ line: i + 2, text: "tail " + i, offsetMs: 31 + i })));
   await Promise.all([act("end"), act("end")]);
+  assert.equal(sessions.status(alice, id).recap.gap, false);
   const a = await pull(2);
+  assert.equal(a.lines[0].text, "tail 0");
   assert.equal(a.hasMore, true);
   assert.equal(a.final, false);
   const b = await pull(a.nextSeq);
@@ -867,6 +904,8 @@ test("one queued start, repeated waits, independent viewer, mode changes and one
   const last = await pull(raw.nextSeq, { phase: "original" });
   assert.equal(last.final, true);
   assert.equal(last.originalComplete, false);
+  assert.deepEqual(last.lines, []);
+  assert.deepEqual(raw.lines, []);
   assert.match(last.instruction, /No verified original/);
   assert.equal(await pull(b.nextSeq), null);
   assert.equal(sends.length, 1);
@@ -875,7 +914,7 @@ test("one queued start, repeated waits, independent viewer, mode changes and one
 });
 
 test("a read requires a foreground turn and a viewer requires the captured connection", async t => {
-  const { pull, sessions, owner, feed, state, call } = await listenerFixture(t);
+  const { pull, sessions, owner, feed, state, viewerPage } = await listenerFixture(t);
   feed.push({ line: 1, text: "demo", offsetMs: 1 });
   await sessions.poll();
   owner.turnId = undefined;
@@ -883,7 +922,7 @@ test("a read requires a foreground turn and a viewer requires the captured conne
   owner.turnId = "listener";
   assert.equal((await pull(0)).lines[0].text, "demo");
   state.revision = "another connection";
-  assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript, undefined);
+  assert.equal((await viewerPage()).transcript, undefined);
 });
 
 test("silence times out without ending the turn, cancellation releases the wait", async t => {
@@ -922,7 +961,7 @@ test("unread tail expires without another Agent message", async t => {
   const { sessions, id, tail, act, pull, sends } = await listenerFixture(t, { tailMs: 20 });
   tail.push({ line: 1, text: "tail", offsetMs: 100 });
   await act("end");
-  await new Promise(resolve => setTimeout(resolve, 45));
+  await sleep(45);
   assert.equal(await pull(0), null);
   assert.equal(sessions.status(alice, id).listener, "interrupted");
   assert.equal(sessions.current(alice), undefined);
@@ -930,14 +969,9 @@ test("unread tail expires without another Agent message", async t => {
 });
 
 test("slow listener and independent history cross segments, then reread both originals from zero", async t => {
-  const { bindOriginal } = await import("../server/minutes-original.ts");
-  const { mkdtemp, writeFile, readFile, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "minutes-long-"));
-  t.after(() => rm(root, { force: true, recursive: true }));
+  const root = await tempDir(t);
   const path = join(root, "live-transcript.jsonl");
-  const { id, sessions, feed, tail, act, call, pull, sends } = await listenerFixture(t);
+  const { id, sessions, feed, tail, act, viewerPage, pull, sends } = await listenerFixture(t);
   const count = 1201;
   for (let segment = 1; segment <= 2; segment++) {
     const records = Array.from({ length: count }, (_, i) => ({
@@ -964,7 +998,7 @@ test("slow listener and independent history cross segments, then reread both ori
       await act("pause");
       await act("resume");
     } else {
-      const [viewer, first] = await Promise.all([call({ read: { afterSeq: 0, limit: 100 } }), pull(0)]);
+      const [viewer, first] = await Promise.all([viewerPage(), pull(0)]);
       assert.equal(viewer.transcript.lines[0].text, "展示文本1-1");
       assert.equal(first.lines[0].text, viewer.transcript.lines[0].text);
       assert.equal(await pull(0, { phase: "original" }), null);
@@ -1023,8 +1057,13 @@ test("a published overview binds chapter starts and highlights to original trans
   assert.equal(data.notes.topics[1].items[1].kind, "action");
 });
 
+function renderNotes(notes, timing, dark = false) {
+  return meetingDocument(notes, timing, 14,
+    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
+    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, dark);
+}
+
 test("a recap follows evidence time independently of the report order and the recording pauses", async () => {
-  const { meetingDocument } = await import("../client/meeting-document.ts");
   const notes = { title: "Review", overview: { headline: "Decide <today>", summary: "A & B", seq: 3 },
     topics: [
       { heading: "Start with a pilot", marker: "Pilot", section: "Review <points>", items: [
@@ -1035,10 +1074,8 @@ test("a recap follows evidence time independently of the report order and the re
         { label: "Price", text: "Use the current rate", seq: 1 },
         { kind: "verify", label: "Date", text: "<script>check</script>", seq: 2 }] },
     ] };
-  const render = (patch, content = notes) => meetingDocument(content, { elapsedMs: 90000, overviewMs: 30000,
-    times: [30000, 45000, 48000, 10000, 20000], pauses: [{ from: 21000, to: 25000 }], ...patch }, 14,
-    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
-    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
+  const render = (patch, content = notes) => renderNotes(content, { elapsedMs: 90000, overviewMs: 30000,
+    times: [30000, 45000, 48000, 10000, 20000], pauses: [{ from: 21000, to: 25000 }], ...patch });
   const html = render({});
   assert.match(html, /Decide &lt;today&gt;/);
   assert.match(html, /Discussion.*Terms &amp; fees.*00:10.*Pilot.*00:30.*Review &lt;points&gt;/s);
@@ -1055,18 +1092,15 @@ test("a recap follows evidence time independently of the report order and the re
 });
 
 test("timeline-only context remains readable when a timeline cannot be formed", async () => {
-  const { meetingDocument } = await import("../client/meeting-document.ts");
   const notes = { topics: [{ heading: "Introductions", layout: "timeline",
     items: [{ label: "Chair", text: "Sam moderated", seq: 1 }] }] };
-  const html = meetingDocument(notes, { times: [0], pauses: [], elapsedMs: 8000 }, 14,
-    { foreground: "#111", foregroundMuted: "#555", border: "#ccc" },
-    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, true);
+  const html = renderNotes(notes, { times: [0], pauses: [], elapsedMs: 8000 }, true);
   assert.match(html, /Introductions.*Sam moderated.*00:00/s);
 });
 
 test("only the original listener can publish one timestamped card after the Skill loads", async t => {
-  const { meetingDocument } = await import("../client/meeting-document.ts");
-  const { feed, sessions, act, pull, publish, owner, cards, id } = await listenerFixture(t);
+  let enabled = true;
+  const { feed, sessions, act, pull, publish, owner, cards, id } = await listenerFixture(t, { enabled: async () => enabled });
   const attack = '</p><script>alert(1)</script><img src="https://invalid.invalid" onerror=alert(1)>';
   const notes = { title: "会议纪要", topics: [{ heading: attack, items: [{ label: "决定", text: attack, seq: 1 }] }] };
   feed.push({ line: 1, offsetMs: 65000, text: "会议决定",
@@ -1076,6 +1110,7 @@ test("only the original listener can publish one timestamped card after the Skil
   assert.equal(live.lines[0].text, "会议决定");
   assert.equal(live.skill, undefined);
   assert.equal((await publish(notes)).isError, true);
+  enabled = false;
   await act("end");
   const tail = await pull(live.nextSeq);
   assert.equal(tail.skill, undefined);
@@ -1098,8 +1133,7 @@ test("only the original listener can publish one timestamped card after the Skil
   assert.equal(previews[0].agentId, alice.agentId);
   assert.deepEqual(previews[0].item.data.times, [65000]);
   assert.equal(sessions.status(alice, id).published, true);
-  const html = meetingDocument(notes, previews[0].item.data, 14, { foreground: "#111", foregroundMuted: "#222", border: "#ccc" },
-    { topics: "Topics", timeline: "Discussion", highlights: "Key points", verify: "Verify", actions: "Follow-up" }, false);
+  const html = renderNotes(notes, previews[0].item.data);
   assert.match(html, /&lt;script&gt;/);
   assert.doesNotMatch(html, /<(script|img|iframe|link|a)\b|url\(/i);
   assert.match(html, /<time>01:05<\/time>/);
@@ -1166,11 +1200,7 @@ test("explicit reconnect continues the cursor and can restart a cancelled origin
 });
 
 test("an empty skill cannot authorize publication", async t => {
-  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const skillRoot = await mkdtemp(join(tmpdir(), "empty-notes-"));
-  t.after(() => rm(skillRoot, { recursive: true, force: true }));
+  const skillRoot = await tempDir(t);
   const dir = join(skillRoot, "server", "meeting-notes");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "SKILL.md"), "  \n");
@@ -1212,7 +1242,7 @@ test("batched launch messages isolate the original pass from another meeting's l
   sessions.turnEnded(owner.agentId, owner.turnId);
   await act("reconnect");
   const b = sessions.propose(owner, undefined, "demo");
-  await call({ id: b.id, control: { action: "start", version: 0, environment: "offline", mode: "listen" } });
+  await call({ id: b.id, control: start });
   feed.push({ line: 1, text: "live B", offsetMs: 0 });
   await sessions.poll();
   owner.turnId = "batched";
@@ -1262,10 +1292,7 @@ test("unacknowledged live page replays across a segment boundary and a lost fina
 });
 
 test("a stopped live transcript follows the exact archive inode and verifies the last line", async t => {
-  const { bindOriginal } = await import("../server/minutes-original.ts");
-  const { mkdtemp, mkdir, rename, writeFile, rm } = await import("node:fs/promises");
-  const root = await mkdtemp("/tmp/minutes-archive-");
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const path = root + "/live-transcript.jsonl";
   const archive = root + "/live-sessions/live-transcript-20261218-163538221.jsonl";
   await mkdir(root + "/live-sessions");
@@ -1281,7 +1308,7 @@ test("a stopped live transcript follows the exact archive inode and verifies the
 
 test("processed evidence replaces live rows without moving the listener cursor across pauses", async t => {
   let part = 0;
-  const { feed, sessions, act, pull, call, publish } = await listenerFixture(t, {
+  const { feed, sessions, act, pull, viewerPage, publish } = await listenerFixture(t, {
     processed: async () => ++part === 1 ? { lines: [{ text: "週會记录", offsetMs: 2000 }, { text: "结束", offsetMs: 3000 }] } : undefined,
   });
   feed.push({ line: 1, text: "周围", offsetMs: 0 });
@@ -1297,19 +1324,16 @@ test("processed evidence replaces live rows without moving the listener cursor a
   const raw = await pull(0, { phase: "original" });
   assert.deepEqual(raw.lines.map(x => [x.seq, x.segment, x.text]), [[1,1,"週會记录"],[2,1,"结束"],[3,2,"第二段"]]);
   assert.equal(raw.lines[0].elapsedMs, 2000);
-  const view = await call({ read: { afterSeq: 0, limit: 100 } });
+  const view = await viewerPage();
   assert.equal(view.meeting.recap.fallback, true);
   assert.equal(view.transcript.lines[0].text, "週會记录");
   const posted = await publish({ title: "研发周会", topics: [{ heading: "议程", items: [{ label: "结论", text: "结束", seq: 2 }] }] });
   assert.ok(!posted.isError);
-  assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript.lines[1].text, "结束");
+  assert.equal((await viewerPage()).transcript.lines[1].text, "结束");
 });
 
 test("processed audio binds to its own WAV, keeps timestamps and respects later title edits", async t => {
-  const { processedTranscript } = await import("../server/minutes-processed.ts");
-  const { mkdtemp, readFile, writeFile, rm } = await import("node:fs/promises");
-  const root = await mkdtemp("/tmp/minutes-final-");
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = root + "/ours.wav";
   const path = root + "/ours.md";
   const date = new Date();
@@ -1386,16 +1410,13 @@ test("a new meeting takes priority over pending notes", async t => {
 
 test("local called mode stays idle, reads only on a bound mention and wakes again for the complete recap", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  const { feed, tail, sessions, owner, id, sends, act, pull, publish } = await listenerFixture(t, { local: true, mode: "called" });
-  feed.push(...Array.from({ length: 60 }, (_, i) => localLine(i + 1, "普通讨论")));
-  await sessions.poll();
+  const { speak, tail, sessions, owner, id, sends, act, pull, publish } = await listenerFixture(t, { local: true, mode: "called" });
+  await speak(1, "普通讨论", 60);
   t.mock.timers.tick(100_000);
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 0);
-  feed.push(localLine(61, "Da 5 id，请确认发布时间。"));
-  await sessions.poll();
-  await settle();
+  await speak(61, "Da 5 id，请确认发布时间。");
   assert.equal(sends.length, 1);
   assert.equal(sends[0].options.activeTurnBehavior, "queue");
   assert.doesNotMatch(sends[0].text, /发布时间/);
@@ -1427,17 +1448,14 @@ test("local called mode stays idle, reads only on a bound mention and wakes agai
 
 test("local listen mode streams to the viewer and only wakes the Bot for the complete recap", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  const { feed, tail, sessions, sends, act, call, pull } = await listenerFixture(t, { local: true });
-  feed.push(localLine(1, "Da5id，先听一下。"));
-  await sessions.poll();
+  const { speak, tail, sessions, sends, act, viewerPage, pull } = await listenerFixture(t, { local: true });
+  await speak(1, "Da5id，先听一下。");
   t.mock.timers.tick(90_000);
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 0);
-  feed.push(...Array.from({ length: 12 }, (_, i) => localLine(i + 2, "讨论")));
-  await sessions.poll();
-  await settle();
-  assert.equal((await call({ read: { afterSeq: 0, limit: 100 } })).transcript.nextSeq, 13);
+  await speak(2, "讨论", 12);
+  assert.equal((await viewerPage()).transcript.nextSeq, 13);
   assert.equal(sends.length, 0);
   tail.push(localLine(14, "周五确认"));
   await act("end");
@@ -1451,15 +1469,11 @@ test("local listen mode streams to the viewer and only wakes the Bot for the com
 });
 
 test("called mode queues a second mention behind the first turn and reuses it for the recap", async t => {
-  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
-  feed.push(localLine(1, "Da5id，你怎么看？"));
-  await sessions.poll();
-  await settle();
+  const { speak, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  await speak(1, "Da5id，你怎么看？");
   assert.equal(sends.length, 1);
   assert.equal((await pull()).batchComplete, true);
-  feed.push(localLine(2, "Da5id，还需要确认什么？"));
-  await sessions.poll();
-  await settle();
+  await speak(2, "Da5id，还需要确认什么？");
   assert.equal(sends.length, 1);
   sessions.turnEnded(owner.agentId, owner.turnId);
   await settle();
@@ -1474,12 +1488,9 @@ test("called mode queues a second mention behind the first turn and reuses it fo
 });
 
 test("a name split by the recognizer wakes the same Bot and cancellation still permits a recap", async t => {
-  const { feed, sessions, owner, sends, act, pull, id } = await listenerFixture(t, { local: true, mode: "called" });
-  feed.push(localLine(1, "请问 Da"));
-  await sessions.poll();
-  feed.push(localLine(2, "5id 可以解释一下吗？"));
-  await sessions.poll();
-  await settle();
+  const { speak, sessions, owner, sends, act, pull, id } = await listenerFixture(t, { local: true, mode: "called" });
+  await speak(1, "请问 Da");
+  await speak(2, "5id 可以解释一下吗？");
   assert.equal(sends.length, 1);
   assert.equal((await pull()).batchComplete, true);
   sessions.turnEnded(owner.agentId, owner.turnId, false);
@@ -1492,16 +1503,13 @@ test("a name split by the recognizer wakes the same Bot and cancellation still p
 });
 
 test("switching to called mode only matches new speech and waits for a live turn to finish before recap", async t => {
-  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "listen" });
-  feed.push(...Array.from({ length: 20 }, (_, i) => localLine(i + 1, "旁白")));
-  await sessions.poll();
+  const { speak, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "listen" });
+  await speak(1, "旁白", 20);
   await act("mode", { mode: "called" });
   await sessions.poll();
   await settle();
   assert.equal(sends.length, 0);
-  feed.push(localLine(21, "Da5id，请确认日期。"));
-  await sessions.poll();
-  await settle();
+  await speak(21, "Da5id，请确认日期。");
   assert.equal((await pull()).lines[0].seq, 21);
   await act("end");
   await settle();
@@ -1514,24 +1522,17 @@ test("switching to called mode only matches new speech and waits for a live turn
 });
 
 test("a new mention after cancellation wakes the Bot, switching to listen clears pending mentions", async t => {
-  const { feed, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
-  feed.push(localLine(1, "Da5id，今天发布吗？"));
-  await sessions.poll();
-  await settle();
+  const { speak, sessions, owner, sends, act, pull } = await listenerFixture(t, { local: true, mode: "called" });
+  await speak(1, "Da5id，今天发布吗？");
   await pull();
   sessions.turnEnded(owner.agentId, owner.turnId, false);
-  feed.push(localLine(2, "先等等。"));
-  await sessions.poll();
-  await settle();
+  await speak(2, "先等等。");
   assert.equal(sends.length, 1);
-  feed.push(localLine(3, "Da5id，明天呢？"));
-  await sessions.poll();
-  await settle();
+  await speak(3, "Da5id，明天呢？");
   assert.equal(sends.length, 2);
   owner.turnId = "second";
   assert.equal((await pull()).batchComplete, true);
-  feed.push(localLine(4, "Da5id，下周呢？"));
-  await sessions.poll();
+  await speak(4, "Da5id，下周呢？");
   await act("mode", { mode: "listen" });
   sessions.turnEnded(owner.agentId, owner.turnId);
   await act("mode", { mode: "called" });

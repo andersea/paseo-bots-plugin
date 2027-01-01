@@ -1,12 +1,13 @@
 import { strict as assert } from "node:assert";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createMemoryStore } from "../server/memory.ts";
+import { createStore } from "../server/store.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("migrates legacy assistants.json memories once into structured memories.json", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-mem-migrate-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   await writeFile(join(root, "assistants.json"), JSON.stringify([{
     id: "primary",
     primary: true,
@@ -25,8 +26,6 @@ test("migrates legacy assistants.json memories once into structured memories.jso
     }],
   }]), "utf8");
 
-  const { createStore } = await import("../server/store.ts");
-  const { createMemoryStore } = await import("../server/memory.ts");
   const store = createStore(root);
   const memory = createMemoryStore(root, store);
 
@@ -45,10 +44,7 @@ test("migrates legacy assistants.json memories once into structured memories.jso
 });
 
 test("supports L0/L1/L2 progressive tools, Chinese/English hybrid search, and TTL/archive filtering", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-mem-tools-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
-  const { createMemoryStore } = await import("../server/memory.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const memory = createMemoryStore(root, store);
 
@@ -110,10 +106,7 @@ test("supports L0/L1/L2 progressive tools, Chinese/English hybrid search, and TT
 });
 
 test("detects conflict candidates on auto upsert, merges with optimistic lock, and resets single-bot cache safely", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-mem-conflict-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
-  const { createMemoryStore } = await import("../server/memory.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const other = await store.create({ name: "Other" });
   const memory = createMemoryStore(root, store);
@@ -197,10 +190,7 @@ test("detects conflict candidates on auto upsert, merges with optimistic lock, a
 });
 
 test("invalidates TTL cache when an entry expires, rejects update/merge without id, clears expiresAt, and preserves catalog budget", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-mem-ttl-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
-  const { createMemoryStore } = await import("../server/memory.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const memory = createMemoryStore(root, store);
 
@@ -237,6 +227,7 @@ test("invalidates TTL cache when an entry expires, rejects update/merge without 
   assert.equal(cleared.entry.expiresAt, undefined);
 
   // 4. Stale cache invalidates automatically once a short-TTL item expires
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const soon = new Date(Date.now() + 30).toISOString();
   await memory.upsert("primary", {
     category: "experience",
@@ -247,7 +238,7 @@ test("invalidates TTL cache when an entry expires, rejects update/merge without 
   }, "bot");
   const beforeExp = await memory.ls("primary");
   assert.equal(beforeExp.categories.find((c) => c.category === "experience")?.count, 1);
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.mock.timers.tick(30);
   const afterExp = await memory.ls("primary");
   assert.equal(afterExp.categories.find((c) => c.category === "experience")?.count, 0);
 
@@ -268,9 +259,7 @@ test("invalidates TTL cache when an entry expires, rejects update/merge without 
 });
 
 test("memory edits keep access history and identity, and merge combines labels without duplicates", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-mem-edits-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createMemoryStore } = await import("../server/memory.ts");
+  const root = await tempDir(t);
   const memory = createMemoryStore(root);
   const expiresAt = new Date(Date.now() + 60_000).toISOString();
   const { entry: added } = await memory.upsert("primary", {
@@ -305,9 +294,7 @@ test("memory edits keep access history and identity, and merge combines labels w
 });
 
 test("search ranks the strongest matching field and counts each query token once", async t => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-memory-score-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createMemoryStore } = await import("../server/memory.ts");
+  const root = await tempDir(t);
   const memory = createMemoryStore(root);
   for (const level of ["l0", "l1", "l2"]) {
     await memory.upsert("primary", { category: "facts", l0: level, l1: "notes", l2: "body", mode: "add",

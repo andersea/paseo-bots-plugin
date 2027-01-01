@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import fs, { link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import fs, { link, mkdir, readFile, readdir, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { cleanLegacyBotMentions } from "../server/legacy-bot-mentions.ts";
 import { createStore } from "../server/store.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("Bot profile changes leave workspaces free of generated references", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mentions-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const cwd = store.workspace("primary");
   await mkdir(cwd, { recursive: true });
@@ -21,9 +21,7 @@ test("Bot profile changes leave workspaces free of generated references", async 
 });
 
 test("legacy cleanup removes indexed unmodified files and preserves user files and links", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mentions-upgrade-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { cleanLegacyBotMentions } = await import("../server/legacy-bot-mentions.ts");
+  const root = await tempDir(t);
   const ownerId = "4941ea32-cc0d-4d10-b90a-a6c416a663c2";
   const cwd = join(root, "bots", ownerId, "workspace");
   const outside = join(root, "project");
@@ -55,9 +53,7 @@ test("legacy cleanup removes indexed unmodified files and preserves user files a
 });
 
 test("legacy cleanup preserves a file replaced by an editor during deletion", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mentions-save-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { cleanLegacyBotMentions } = await import("../server/legacy-bot-mentions.ts");
+  const root = await tempDir(t);
   const workspace = join(root, "bots", "primary", "workspace");
   const original = join(workspace, "Ally.bot");
   const draft = join(workspace, "editor-draft");

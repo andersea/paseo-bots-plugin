@@ -1,9 +1,9 @@
+import { serviceDir, tempDir } from "./fixtures/temp-dir.mjs";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createStore } from "../server/store.ts";
@@ -16,8 +16,7 @@ import { resolveMcpSettingsChange } from "../server/private-mcp-command.ts";
 const local = { name: "Reports", enabled: true, connection: { type: "http", url: "http://127.0.0.1:4321/mcp" } };
 
 test("command settings resolve arbitrary host executables and keep argument boundaries", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mcp-command-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const executable = process.platform === "win32" ? "python.exe" : "python";
   if (process.platform === "win32") await writeFile(join(root, executable), "");
   else {
@@ -125,10 +124,10 @@ test("authenticated Streamable HTTP confines headers to the configured address",
 });
 
 test("stdio launcher forwards literal values and host references to the selected subprocess", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mcp-stdio-"));
   const lifetime = new AbortController();
   const stdio = createPrivateMcpStdio(lifetime.signal, { MCP_TEST_SOURCE: "only in host", PATH: process.env.PATH });
-  t.after(async () => { lifetime.abort(); await stdio.prune("primary", { revision: 0, servers: [] }); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { lifetime.abort(); await stdio.prune("primary", { revision: 0, servers: [] }); });
+  const root = await tempDir(t);
   const { after } = prepareMcpChange({ revision: 0, servers: [] }, { action: "create", server: { ...local, connection: {
     type: "stdio", command: process.execPath, args: ["-p", "JSON.stringify([process.env.DEMO_VALUE, process.env.DEMO_SECRET, process.env.DEMO_REFERENCE, process.cwd()])"],
   } }, access: { type: "stdio", env: [{ name: "DEMO_VALUE", source: "value", value: "${UNEXPANDED}" },
@@ -147,8 +146,7 @@ test("stdio launcher forwards literal values and host references to the selected
 });
 
 test("arbitrary command settings preserve the working directory and stdout", { skip: process.platform === "win32" }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mcp-npm-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { "mcp-fixture": "node server.cjs" } }));
   const fixture = '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ cwd: process.cwd() }));';
   await writeFile(join(root, "server.cjs"), fixture);
@@ -164,9 +162,7 @@ test("arbitrary command settings preserve the working directory and stdout", { s
 });
 
 test("Pi lists tools over authenticated HTTP and receives scoped stdio env", { skip: process.env.PASEO_BOTS_TEST_PI !== "1", timeout: 15_000 }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mcp-pi-"));
-  const lifetime = new AbortController();
-  t.after(async () => { lifetime.abort(); await rm(root, { recursive: true, force: true }); });
+  const { root, signal } = await serviceDir(t);
   const init = { serverInfo: { name: "demo", version: "1.0.0" }, capabilities: { tools: {} } };
   let queried = false;
   const fixture = createServer(async (request, response) => {
@@ -190,7 +186,7 @@ test("Pi lists tools over authenticated HTTP and receives scoped stdio env", { s
     ...local, connection: { type: "http", url: `http://127.0.0.1:${fixture.address().port}/mcp` },
   }, access: { type: "http", headers: [{ name: "Authorization", value: "Bearer demo-pi" }, { name: "X-Api-Key", value: "demo-pi-key" }] } },
   "a0000000-0000-4000-8000-000000000000");
-  const bridge = await startPrivateMcpHttp(async () => http.config, lifetime.signal);
+  const bridge = await startPrivateMcpHttp(async () => http.config, signal);
   const script = join(root, "stdio-fixture.cjs");
   await writeFile(script, `const readline = require("node:readline");
 if (process.env.PASEO_TEST_STDIO !== "!demo-stdio") process.exit(1);
@@ -203,7 +199,7 @@ readline.createInterface({input: process.stdin}).on("line", (line) => {
 });`);
   const stdio = prepareMcpChange(http.config, { action: "create", server: { ...local, connection: { type: "stdio", command: process.execPath, args: [script] } },
     access: { type: "stdio", env: [{ name: "PASEO_TEST_STDIO", source: "secret", value: "!demo-stdio" }] } }, "stdio-fixture");
-  const runner = createPrivateMcpStdio(lifetime.signal);
+  const runner = createPrivateMcpStdio(signal);
   await writeFile(join(root, "mcp.json"), JSON.stringify({ mcpServers: {
     demo_http: bridge.connection("primary", http.after), demo_stdio: await runner.connection("primary", stdio.after),
   } }), { mode: 0o600 });
@@ -214,8 +210,7 @@ readline.createInterface({input: process.stdin}).on("line", (line) => {
 });
 
 test("private MCP is stored per Bot and conditional writes survive renames and restarts", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mcp-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const alpha = await store.create({ name: "Alpha" });
   const beta = await store.create({ name: "Beta" });

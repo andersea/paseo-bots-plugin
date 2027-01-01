@@ -5,7 +5,8 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { DaemonClient, createHostClient, WebSocket } from "#server-dependencies";
+import { daemonSdk } from "#server-dependencies";
+import type { createHostClient } from "@getpaseo/client/node";
 import type { WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
 import { execCommand } from "@getpaseo/plugin/server";
 import { validateCronExpression } from "@getpaseo/protocol/schedule/cron-expression";
@@ -73,6 +74,7 @@ export function createOwnerIpcClient(endpoint: string, config: Parameters<typeof
   if (!(process.platform === "win32" ? endpoint.startsWith("\\\\.\\pipe\\") : endpoint.startsWith("/"))) {
     throw new Error("SCHEDULE_HOST_UNAVAILABLE");
   }
+  const { DaemonClient, WebSocket } = daemonSdk();
   return new DaemonClient({
     ...config,
     url: "ws://localhost/ws",
@@ -84,6 +86,19 @@ export function createOwnerIpcClient(endpoint: string, config: Parameters<typeof
   });
 }
 
+function localClient(home: string, { connection, ownerIpc }: Awaited<ReturnType<typeof localEndpoint>>) {
+  return (ownerIpc ? createOwnerIpcClient : daemonSdk().createHostClient)(connection, {
+    clientId: randomUUID(), clientType: "cli", appVersion: "0.17.5", connectTimeoutMs: 8_000,
+    reconnect: { enabled: false },
+    localCredential: ownerIpc ? undefined
+      : async () => (await readFile(join(home, "local-credential"), "utf8").catch(() => "")).trim() || undefined,
+  });
+}
+
+export async function createLocalClient(home: string) {
+  return localClient(home, await localEndpoint(home));
+}
+
 export function localDaemon(home: string) {
   let endpoint: ReturnType<typeof localEndpoint> | undefined;
   async function connect() {
@@ -91,13 +106,7 @@ export function localDaemon(home: string) {
     const address = endpoint;
     let client: Client | undefined;
     try {
-      const { connection, ownerIpc } = await address;
-      client = (ownerIpc ? createOwnerIpcClient : createHostClient)(connection, {
-        clientId: randomUUID(), clientType: "cli", appVersion: "0.17.5", connectTimeoutMs: 8_000,
-        reconnect: { enabled: false },
-        localCredential: ownerIpc ? undefined
-          : async () => (await readFile(join(home, "local-credential"), "utf8").catch(() => "")).trim() || undefined,
-      });
+      client = localClient(home, await address);
       await client.connect();
       return client;
     } catch (error) {

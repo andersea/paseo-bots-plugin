@@ -335,6 +335,7 @@ export function createMailSync(tasks: EventTasks, connections: MailConnections, 
       pruneAt = Date.now() + 60 * 60_000;
       await tasks.pruneMailSnapshots();
     }
+    return subscriptions.some(({ mailStatus }) => mailStatus !== "reset");
   }
 
   async function preview(botId: string, trigger: MailTrigger) {

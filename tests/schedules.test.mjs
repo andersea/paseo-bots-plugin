@@ -1,8 +1,18 @@
 import { strict as assert } from "node:assert";
+import { join } from "node:path";
 import { test } from "node:test";
+import {
+  applyTaskChange,
+  editTask,
+  expiredBotScheduleRegistration,
+  prepareNewBotSchedule,
+  previewTaskChange,
+  updateTaskPermissions,
+} from "../server/schedules.ts";
+import { createStore } from "../server/store.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("edits the same native heartbeat and rejects tasks from another assistant", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const records = [
     { id: "own", target: { type: "agent", agentId: "a" }, name: "Week", prompt: "Old",
       cadence: { type: "cron", expression: "0 9 * * 1" }, status: "active", nextRunAt: null },
@@ -25,7 +35,6 @@ test("edits the same native heartbeat and rejects tasks from another assistant",
 });
 
 test("reports failure when the daemon accepted a run request but the heartbeat failed", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const schedule = { id: "id", target: { type: "agent", agentId: "a" }, runs: [] };
   const daemon = {
     scheduleInspect: async () => ({ schedule }),
@@ -35,7 +44,6 @@ test("reports failure when the daemon accepted a run request but the heartbeat f
 });
 
 test("confirms a new native run without waiting for its completion RPC", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const existing = { id: "older", status: "succeeded" };
   const current = { id: "new", status: "running", scheduledFor: "2026-12-04T01:00:00Z", startedAt: "2026-12-04T01:00:00Z" };
   const schedule = { id: "weekly", target: { type: "agent", agentId: "a" }, name: "Weekly",
@@ -58,7 +66,6 @@ test("confirms a new native run without waiting for its completion RPC", async (
 });
 
 test("blocks repeat clicks before a start is confirmed and while the last run is active", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const schedule = { id: "weekly", target: { type: "agent", agentId: "a" }, name: "Weekly",
     cadence: { type: "cron", expression: "0 9 * * 1" }, status: "active", nextRunAt: null };
   const { promise: submitted, resolve: markSubmitted } = Promise.withResolvers();
@@ -89,7 +96,6 @@ test("blocks repeat clicks before a start is confirmed and while the last run is
 });
 
 test("reports an already running schedule as busy for both daemon error formats", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const schedule = { id: "weekly", target: { type: "agent", agentId: "a" }, runs: [] };
   const detail = "Schedule weekly is already running";
   for (const scheduleRunOnce of [
@@ -103,7 +109,6 @@ test("reports an already running schedule as busy for both daemon error formats"
 });
 
 test("lists owned schedules from one summary request", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const schedule = { id: "own", target: { type: "agent", agentId: "a" }, name: "Weekly", prompt: "Summarize",
     cadence: { type: "cron", expression: "0 9 * * 1", timezone: "UTC" }, status: "active", nextRunAt: null };
   const daemon = {
@@ -116,7 +121,6 @@ test("lists owned schedules from one summary request", async () => {
 });
 
 test("changing a schedule's permissions updates only its mode and checks the owner and provider", async () => {
-  const { updateTaskPermissions } = await import("../server/schedules.ts");
   const owner = { agentIds: [], directory: "/bots", scheduleIds: ["weekly"] };
   const schedule = { id: "weekly", status: "paused", target: { type: "new-agent", config: {
     cwd: "/bots", provider: "codex", modeId: "auto",
@@ -139,12 +143,7 @@ test("changing a schedule's permissions updates only its mode and checks the own
 });
 
 test("creates a native independent runner with the selected permissions", async (t) => {
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { editTask } = await import("../server/schedules.ts");
-  const directory = await mkdtemp(join(tmpdir(), "paseo-scheduled-bot-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const schedules = [];
   const daemon = {
     listProviderModes: async () => ({ modes: [{ id: "auto" }, { id: "full-access" }] }),
@@ -170,12 +169,7 @@ test("creates a native independent runner with the selected permissions", async 
 });
 
 test("creates a task for a provider that exposes no permission modes", async (t) => {
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { applyTaskChange, previewTaskChange } = await import("../server/schedules.ts");
-  const directory = await mkdtemp(join(tmpdir(), "paseo-scheduled-bot-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const owner = { agentIds: [], directory, scheduleIds: [], setSchedule: async () => {} };
   const agent = { provider: "pi" };
   const input = { action: "save", prompt: "Summarize", cron: "0 9 * * 1", timezone: "UTC", agent };
@@ -194,11 +188,9 @@ test("creates a task for a provider that exposes no permission modes", async (t)
     title: undefined, archiveOnFinish: true } }]);
   assert.deepEqual(owner.scheduleIds, ["pi-task"]);
 
-
 });
 
 test("clears the previous permission mode when switching to a provider with no modes", async () => {
-  const { applyTaskChange } = await import("../server/schedules.ts");
   const directory = "/bots";
   const owner = { agentIds: [], directory, scheduleIds: ["saved"] };
   const schedule = { id: "saved", status: "active", target: { type: "new-agent", config: {
@@ -219,12 +211,7 @@ test("clears the previous permission mode when switching to a provider with no m
 });
 
 test("uses the Agent default when modes exist and clears a saved mode on the same provider", async (t) => {
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { applyTaskChange, previewTaskChange } = await import("../server/schedules.ts");
-  const directory = await mkdtemp(join(tmpdir(), "paseo-scheduled-default-mode-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await tempDir(t);
   const owner = { agentIds: [], directory, scheduleIds: ["saved"], setSchedule: async () => {} };
   const schedule = { id: "saved", status: "active", name: null, prompt: "Old",
     cadence: { type: "cron", expression: "0 9 * * 1", timezone: "UTC" },
@@ -249,7 +236,6 @@ test("uses the Agent default when modes exist and clears a saved mode on the sam
 });
 
 test("preserves saved and unset permissions when editing, resuming, or running an existing task", async () => {
-  const { applyTaskChange, previewTaskChange } = await import("../server/schedules.ts");
   const directory = "/bots";
   const owner = { agentIds: [], directory, scheduleIds: ["saved"] };
   for (const modeId of ["auto", undefined]) {
@@ -282,13 +268,7 @@ test("preserves saved and unset permissions when editing, resuming, or running a
 });
 
 test("new Bot task registration binds before activation, rolls back on failure, and recovers lost responses", async (t) => {
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { createStore } = await import("../server/store.ts");
-  const { expiredBotScheduleRegistration, prepareNewBotSchedule } = await import("../server/schedules.ts");
-  const root = await mkdtemp(join(tmpdir(), "paseo-bot-task-registration-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const bot = await store.create({ name: "New Bot" });
   const directory = join(root, "bots");
@@ -352,7 +332,6 @@ test("new Bot task registration binds before activation, rolls back on failure, 
 });
 
 test("lists a current run separately from whether the schedule is enabled", async () => {
-  const { editTask } = await import("../server/schedules.ts");
   const summary = { id: "own", target: { type: "agent", agentId: "a" }, name: "Weekly",
     cadence: { type: "cron", expression: "0 9 * * 1" }, status: "active", nextRunAt: "2026-12-07T01:00:00Z" };
   let runs = [{ status: "running" }];

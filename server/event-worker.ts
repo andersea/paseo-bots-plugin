@@ -150,5 +150,6 @@ export function createEventWorker({ tasks, signal, withDaemon, cancel, bot, work
         }
       }
     });
+    return true;
   };
 }

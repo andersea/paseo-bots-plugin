@@ -1,8 +1,8 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
+import { writeNodeCommand } from "./fixtures/commands.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { offlineWorker } from "../server/doubao.ts";
 
@@ -16,24 +16,23 @@ for (const [reason, fault] of [
   ["timeout", "return"],
 ]) {
   test(`worker identifies ${reason} and retries on a fresh process`, async t => {
-    const root = await mkdtemp(join(tmpdir(), "doubao-worker-"));
-    const path = join(root, "worker");
     const received = [];
     const observe = event => received.push(event);
     events.subscribe(observe);
-    const worker = offlineWorker(path);
+    let worker;
     t.after(async () => {
-      await worker.close();
+      await worker?.close();
       events.unsubscribe(observe);
-      await rm(root, { recursive: true, force: true });
     });
-    const install = body => writeFile(path, `#!${process.execPath}
+    const path = join(await tempDir(t), "worker");
+    worker = offlineWorker(path);
+    const install = body => writeNodeCommand(path, `
 require("node:readline").createInterface({input:process.stdin}).on("line", line => {
   const {id,op} = JSON.parse(line);
   if (op === "chunk") { ${body} }
   console.log(JSON.stringify({id,ok:true,text:op === "end" ? "private response" : ""}));
 });
-`, { mode: 0o700 });
+`);
     await install(fault);
     const pcm = Buffer.alloc(640, 27);
     const recognize = async () => {

@@ -1,20 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
+import { createLocalClient } from "../server/schedules.ts";
 
 const home = process.env.PASEO_HOME;
 assert.ok(home?.includes("/paseo-bot-event-smoke."), "Use the isolated event-task test home");
-const { listen } = JSON.parse(execFileSync("paseo", ["daemon", "status", "--home", home, "--json"], { encoding: "utf8" }));
-assert.match(listen, /^127\.0\.0\.1:\d+$/);
-const client = createHostClient(listen, {
-  clientId: randomUUID(), clientType: "cli", reconnect: { enabled: false },
-  localCredential: async () => (await readFile(join(home, "local-credential"), "utf8")).trim(),
-});
+const client = await createLocalClient(home);
 const paseo = createPaseoApi(client);
 const invoke = (method, input) => client.invokePluginRpc("personal-assistants", method, input);
 const call = async (input, error) => {
@@ -64,78 +57,81 @@ async function webhook(task, key, valid = true) {
 
 try {
   await client.connect();
-  const { agentOptions } = await call({ op: "agent-options", config: { provider: "codex" } });
-  const models = agentOptions.models.filter((model) => model.thinkingOptions?.some(({ id }) => id === "low"));
-  assert.ok(models.length >= 2);
-  const chosen = models.find(({ id }) => id === "lite/gpt-6.2-sol") ?? models[0];
-  const agent = { provider: "codex", model: chosen.id, modeId: "auto", thinkingOptionId: "low" };
-  const chatAgent = { ...agent, model: models.find(({ id }) => id !== chosen.id).id };
-  bot = (await call({ op: "create", profile: { name: "事件任务演示", role: "Your demo role marker is " + token,
-    memoryEnabled: false, agentConfig: chatAgent } })).bot;
-  other = (await call({ op: "create", profile: { name: "事件隔离演示", memoryEnabled: false } })).bot;
+  let agent;
   const create = async (trigger, prompt = "Reply only with your demo role marker. Do not call tools.", config = agent) =>
     (await tasks({ action: "create_event_task", task: { trigger, prompt, agent: config } })).savedEventTask;
 
-  const pr = await create({ source: "github", event: "pull_request", repository: "demo/repo" });
-  chat = paseo.agents.ref((await call({ op: "get", id: bot.id })).bot.agentId);
-  assert.ok(chat.id);
-  assert.equal((await chat.refresh()).agent.model, chatAgent.model);
-  assert.equal((await list())[0].receivedAt, undefined);
-  await tasks({ action: "event_connection", id: pr.id }, "TASK_NOT_FOUND", other.id);
+  if (!process.argv.includes("--fixture-only")) {
+    const { agentOptions } = await call({ op: "agent-options", config: { provider: "codex" } });
+    const models = agentOptions.models.filter((model) => model.thinkingOptions?.some(({ id }) => id === "low"));
+    assert.ok(models.length >= 2);
+    const chosen = models.find(({ id }) => id === "lite/gpt-6.2-sol") ?? models[0];
+    agent = { provider: "codex", model: chosen.id, modeId: "auto", thinkingOptionId: "low" };
+    const chatAgent = { ...agent, model: models.find(({ id }) => id !== chosen.id).id };
+    bot = (await call({ op: "create", profile: { name: "事件任务演示", role: "Your demo role marker is " + token,
+      memoryEnabled: false, agentConfig: chatAgent } })).bot;
+    other = (await call({ op: "create", profile: { name: "事件隔离演示", memoryEnabled: false } })).bot;
+    const pr = await create({ source: "github", event: "pull_request", repository: "demo/repo" });
+    chat = paseo.agents.ref((await call({ op: "get", id: bot.id })).bot.agentId);
+    assert.ok(chat.id);
+    assert.equal((await chat.refresh()).agent.model, chatAgent.model);
+    assert.equal((await list())[0].receivedAt, undefined);
+    await tasks({ action: "event_connection", id: pr.id }, "TASK_NOT_FOUND", other.id);
 
-  const githubConnection = await connection(pr);
-  function github({ event = "pull_request", action = "opened", repo = "Demo/Repo", valid = true, key = "demo-pr-opened" } = {}) {
-    const body = JSON.stringify({ action, repository: { full_name: repo }, pull_request: { id: 42, number: 7, body: "UNTRUSTED_" + token } });
-    const signature = createHmac("sha256", valid ? githubConnection.secret : "invalid").update(body).digest("hex");
-    return fetch(githubConnection.url, { method: "POST", body, headers: {
-      "Content-Type": "application/json", "X-GitHub-Event": event, "X-GitHub-Delivery": key, "X-Hub-Signature-256": "sha256=" + signature,
-    } });
+    const githubConnection = await connection(pr);
+    function github({ event = "pull_request", action = "opened", repo = "Demo/Repo", valid = true, key = "demo-pr-opened" } = {}) {
+      const body = JSON.stringify({ action, repository: { full_name: repo }, pull_request: { id: 42, number: 7, body: "UNTRUSTED_" + token } });
+      const signature = createHmac("sha256", valid ? githubConnection.secret : "invalid").update(body).digest("hex");
+      return fetch(githubConnection.url, { method: "POST", body, headers: {
+        "Content-Type": "application/json", "X-GitHub-Event": event, "X-GitHub-Delivery": key, "X-Hub-Signature-256": "sha256=" + signature,
+      } });
+    }
+    assert.equal((await github({ valid: false })).status, 401);
+    assert.equal((await github({ event: "issues" })).status, 204);
+    assert.equal((await github({ action: "closed" })).status, 204);
+    assert.equal((await github({ repo: "other/repo" })).status, 204);
+    assert.equal((await github()).status, 202);
+    reload();
+    const prReport = await result(pr, "completed");
+    assert.equal((await github()).status, 204);
+    assert.equal((await connection(pr)).url, githubConnection.url);
+    assert.equal((await reports()).filter(({ data }) => data.eventTaskId === pr.id).length, 1);
+    const runner = paseo.agents.ref(prReport.data.runAgentId);
+    const runnerState = (await runner.refresh()).agent;
+    assert.equal(runnerState.model, agent.model);
+    assert.equal(runnerState.currentModeId, agent.modeId);
+    assert.equal(runnerState.background, true);
+    const entries = await timeline(runner);
+    assert.ok(JSON.stringify(entries).includes("https://github.com/demo/repo/pull/7"));
+    assert.ok(entries.some((item) => item.type === "assistant_message" && item.text.includes(token)));
+    assert.ok(!JSON.stringify(entries).includes("UNTRUSTED_"));
+    assert.ok(prReport.data.text.includes(token));
+    assert.ok((await list()).find(({ id }) => id === pr.id).receivedAt);
+    console.log("PASS 隔离宿主在聊天未打开时接收签名 PR、选择任务模型、加载角色、重载后恢复且只回执一次");
+
+    const generic = await create({ source: "webhook", event: "request" });
+    const paused = (await tasks({ action: "pause_event_task", id: generic.id, revision: generic.revision })).savedEventTask;
+    assert.equal((await webhook(generic, "paused")).status, 204);
+    assert.equal((await webhook(generic, "bad-token", false)).status, 401);
+    const updated = (await tasks({ action: "resume_event_task", id: generic.id, revision: paused.revision })).savedEventTask;
+    assert.equal((await webhook(generic, "first")).status, 202);
+    assert.equal((await webhook(generic, "first")).status, 204);
+    await result(updated, "completed");
+    console.log("PASS Webhook 鉴权、暂停、恢复与相同 Idempotency-Key 重试");
+
+    const local = await create({ source: "paseo", event: "turn_finished" });
+    await chat.send("Reply only with the word ready. Do not call tools.");
+    await result(local, "completed");
+    await delay(3_000);
+    assert.equal((await reports()).filter(({ data }) => data.eventTaskId === local.id).length, 1);
+    console.log("PASS Paseo 交互回合触发一次，后台事件运行结束不会再次触发");
+
+    await tasks({ action: "pause_event_task", id: local.id, revision: local.revision });
+    await tasks({ action: "update_event_task", id: pr.id, revision: pr.revision, task: {
+      trigger: pr.trigger, prompt: pr.prompt, agent: { ...agent, model: "missing-fixture-model" },
+    } }, "BOT_MODEL_UNAVAILABLE");
+    console.log("PASS 保存时拒绝不可用模型并保留任务配置");
   }
-  assert.equal((await github({ valid: false })).status, 401);
-  assert.equal((await github({ event: "issues" })).status, 204);
-  assert.equal((await github({ action: "closed" })).status, 204);
-  assert.equal((await github({ repo: "other/repo" })).status, 204);
-  assert.equal((await github()).status, 202);
-  reload();
-  const prReport = await result(pr, "completed");
-  assert.equal((await github()).status, 204);
-  assert.equal((await connection(pr)).url, githubConnection.url);
-  assert.equal((await reports()).filter(({ data }) => data.eventTaskId === pr.id).length, 1);
-  const runner = paseo.agents.ref(prReport.data.runAgentId);
-  const runnerState = (await runner.refresh()).agent;
-  assert.equal(runnerState.model, agent.model);
-  assert.equal(runnerState.currentModeId, agent.modeId);
-  assert.equal(runnerState.background, true);
-  const entries = await timeline(runner);
-  assert.ok(JSON.stringify(entries).includes("https://github.com/demo/repo/pull/7"));
-  assert.ok(entries.some((item) => item.type === "assistant_message" && item.text.includes(token)));
-  assert.ok(!JSON.stringify(entries).includes("UNTRUSTED_"));
-  assert.ok(prReport.data.text.includes(token));
-  assert.ok((await list()).find(({ id }) => id === pr.id).receivedAt);
-  console.log("PASS 隔离宿主在聊天未打开时接收签名 PR、选择任务模型、加载角色、重载后恢复且只回执一次");
-
-  const generic = await create({ source: "webhook", event: "request" });
-  const paused = (await tasks({ action: "pause_event_task", id: generic.id, revision: generic.revision })).savedEventTask;
-  assert.equal((await webhook(generic, "paused")).status, 204);
-  assert.equal((await webhook(generic, "bad-token", false)).status, 401);
-  const updated = (await tasks({ action: "resume_event_task", id: generic.id, revision: paused.revision })).savedEventTask;
-  assert.equal((await webhook(generic, "first")).status, 202);
-  assert.equal((await webhook(generic, "first")).status, 204);
-  await result(updated, "completed");
-  console.log("PASS Webhook 鉴权、暂停、恢复与相同 Idempotency-Key 重试");
-
-  const local = await create({ source: "paseo", event: "turn_finished" });
-  await chat.send("Reply only with the word ready. Do not call tools.");
-  await result(local, "completed");
-  await delay(3_000);
-  assert.equal((await reports()).filter(({ data }) => data.eventTaskId === local.id).length, 1);
-  console.log("PASS Paseo 交互回合触发一次，后台事件运行结束不会再次触发");
-
-  await tasks({ action: "pause_event_task", id: local.id, revision: local.revision });
-  await tasks({ action: "update_event_task", id: pr.id, revision: pr.revision, task: {
-    trigger: pr.trigger, prompt: pr.prompt, agent: { ...agent, model: "missing-fixture-model" },
-  } }, "BOT_MODEL_UNAVAILABLE");
-  console.log("PASS 保存时拒绝不可用模型并保留任务配置");
 
   // The fixture provider exercises the official MCP and lifecycle surfaces
   // deterministically without relying on a model to choose the expected tools.

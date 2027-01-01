@@ -1,13 +1,13 @@
 import { strict as assert } from "node:assert";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createSkills, parseSkillLink } from "../server/skills.ts";
 import { mockSkillGit } from "./fixtures/skill-git.mjs";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("imports resources into one workspace and hides disabled skills from discovery", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-skills-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = join(root, "source", "weekly");
   await mkdir(source, { recursive: true });
   await writeFile(join(source, "SKILL.md"), "---\nname: weekly\ndescription: Draft a report\n---\nGroup by project.\n");
@@ -16,7 +16,6 @@ test("imports resources into one workspace and hides disabled skills from discov
   await writeFile(join(source, ".git", "config"), "Repository metadata");
   await mkdir(join(source, "nested", ".GIT"), { recursive: true });
   await writeFile(join(source, "nested", ".GIT", "config"), "Repository metadata");
-  const { createSkills } = await import("../server/skills.ts");
   const first = createSkills(join(root, "first", "workspace"));
   const second = createSkills(join(root, "second", "workspace"));
   const importWeekly = () => first.commitManagement({ action: "import", source });
@@ -35,19 +34,16 @@ test("imports resources into one workspace and hides disabled skills from discov
 });
 
 test("Windows rejects reserved Skill directory names before writing", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-skills-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   t.after(() => Object.defineProperty(process, "platform", platform));
   Object.defineProperty(process, "platform", { value: "win32" });
-  const { createSkills } = await import("../server/skills.ts");
   const skills = createSkills(join(root, "workspace"));
   await assert.rejects(skills.previewWrite({ id: "con", description: "Contact", body: "Body" }, true),
     { message: "INVALID_SKILL_NAME" });
 });
 
 test("maps only supported public skill links to a GitHub repository", async () => {
-  const { parseSkillLink } = await import("../server/skills.ts");
   assert.deepEqual(parseSkillLink("https://skills.sh/vercel-labs/skills/find-skills"), {
     repo: "https://github.com/vercel-labs/skills.git", name: "find-skills",
   });
@@ -63,7 +59,6 @@ test("maps only supported public skill links to a GitHub repository", async () =
 
 test("public Skill imports launch Git with an empty global configuration", async (t) => {
   const root = await mockSkillGit(t);
-  const { createSkills } = await import("../server/skills.ts");
   const skills = createSkills(join(root, "workspace"));
   const [skill] = await skills.previewImport("https://github.com/example/weekly");
   assert.equal(skill.id, "weekly");
@@ -71,9 +66,7 @@ test("public Skill imports launch Git with an empty global configuration", async
 });
 
 test("Bot edits can be restored with the original metadata", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-skills-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createSkills } = await import("../server/skills.ts");
+  const root = await tempDir(t);
   const skills = createSkills(join(root, "workspace"));
   await skills.commitWrite({ id: "bot", description: "Bot", body: "First" }, "bot", true);
   await skills.commitWrite({ id: "bot", description: "Revision", body: "Second" }, "bot", false);
@@ -86,9 +79,7 @@ test("Bot edits can be restored with the original metadata", async (t) => {
 });
 
 test("one assistant cannot import a private Skill from another assistant's directory", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-skills-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createSkills } = await import("../server/skills.ts");
+  const root = await tempDir(t);
   const privateRoot = join(root, "bots");
   const other = join(privateRoot, "other", "workspace");
   await createSkills(other, privateRoot).commitWrite({ id: "other", description: "Private", body: "Private" }, "bot", true);

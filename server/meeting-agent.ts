@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { meetingCardKind, meetingRecapKind, meetingRpc, meetingConsole, transcriptChanges, type MeetingSnapshot, type MeetingNotes } from "../shared/meetings.ts";
 import type { createConnect } from "./connect.ts";
 import type { createMeetings, MeetingOwner } from "./meetings.ts";
+import { createMinutesCli } from "./minutes-provider.ts";
 import { createSerialQueue } from "./serial-queue.ts";
 
 const signals = {
@@ -13,7 +14,7 @@ const signals = {
   zh: { start: "会议已开始。", reconnect: "继续跟进会议。",
     called: "会议中有人点名。", recap: "会议已结束，请整理纪要。" },
 };
-export const meetingReadGuidance = `On a meeting signal (${Object.values(signals).flatMap(copy => Object.values(copy)).map(text => JSON.stringify(text)).join(", ")}), call bot_connect with only app minutes and action meeting_read. Follow the returned instructions. End the turn on batchComplete. On final, publish only as instructed. Never poll between signals. Stop on tool error.`;
+export const meetingReadGuidance = 'On meeting start, reconnect, mention or recap signals call bot_query op=meeting_read with empty args. Follow paging instructions. Stop on batchComplete or error. Never poll. Publish only when instructed on final.';
 
 const modes = {
   listen: "Listen silently. Do not intervene.",
@@ -22,11 +23,41 @@ const modes = {
 const language = { english: "English", simplified: "Simplified Chinese", traditional: "Traditional Chinese", original: "the language of the source" };
 
 type TimelineItem = Parameters<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["append"]>[0];
+type Meetings = ReturnType<typeof createMeetings>;
 
-export function registerMeetingAgent(server: PluginServerContext, meetings: ReturnType<typeof createMeetings>,
+export function lazyMeetings(home: string, directory: () => Promise<string>, data: Promise<string>) {
+  let current: Meetings | undefined;
+  let disposed = false;
+  const replay = process.env.PASEO_BOTS_MEETING_REPLAY ?? "";
+  const minutes = createMinutesCli({
+    replay: process.env.PASEO_BOTS_MINUTES_REPLAY_CLI,
+    async onDisconnect() { if (current && !current.local) await current.disconnect(); },
+  });
+  return {
+    provider: minutes.provider,
+    simulated: minutes.simulated || !!replay,
+    peek: () => disposed ? undefined : current,
+    async load() {
+      if (disposed) return;
+      if (current) return current;
+      const { createMeetings } = await import("./meetings.ts");
+      const driver = minutes.simulated
+        ? (await import("./minutes-cli.ts")).createMinutesDriver(minutes)
+        : (await import("./doubao-driver.ts")).doubaoDriver(home, directory, data, replay);
+      if (!disposed) return current ??= createMeetings(driver);
+    },
+    async dispose() {
+      disposed = true;
+      await current?.dispose();
+    },
+  };
+}
+
+export function registerMeetingAgent(server: PluginServerContext, runtime: Pick<ReturnType<typeof lazyMeetings>, "load" | "peek">,
   service: Promise<ReturnType<typeof createConnect>>,
-  ownerFor: (paseo: PaseoApi, agentId: string) => Promise<MeetingOwner | undefined>, replayEnabled: boolean, background?: PaseoApi) {
-  async function connectionState() {
+  ownerFor: (paseo: PaseoApi, agentId: string) => Promise<MeetingOwner | undefined>, replayEnabled: boolean, background?: PaseoApi,
+  enabled: () => Promise<boolean> = async () => true) {
+  async function connectionState(meetings: Meetings) {
     if (meetings.local) return { kind: "connected", revision: "local", minutesLanguage: undefined } as const;
     return (await service).state("minutes");
   }
@@ -51,7 +82,7 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
     };
     consoles.add(notify);
     try {
-      await push({ id: meetings.current(owner) });
+      await push({ id: runtime.peek()?.current(owner) });
       if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
     } finally {
       consoles.delete(notify);
@@ -61,8 +92,11 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
   async function propose(paseo: PaseoApi, agentId: string,
     selection?: Pick<MeetingSnapshot, "environment" | "mode" | "title">, publish?: (item: TimelineItem) => void) {
     const owner = await ownerFor(paseo, agentId);
-    if (!owner) return;
-    const state = await connectionState();
+    if (!owner || !await enabled()) return;
+    const meetings = await runtime.load();
+    if (!meetings) return;
+    const state = await connectionState(meetings);
+    if (runtime.peek() !== meetings) return;
     const meeting = meetings.propose(owner, selection, state.kind === "connected" ? state.revision : undefined,
       state.kind === "connected" ? state.minutesLanguage : undefined);
     const item = { type: "plugin", id: meeting.id, kind: meetingCardKind, version: 1, data: { id: meeting.id } } as const;
@@ -74,7 +108,9 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
 
   async function publish(paseo: PaseoApi, agentId: string, id: string, notes: MeetingNotes, signal: AbortSignal) {
     return publishQueue(async () => {
-      const connection = await connectionState();
+      const meetings = runtime.peek();
+      if (!meetings) return false;
+      const connection = await connectionState(meetings);
       const owner = await ownerFor(paseo, agentId);
       if (signal.aborted || connection.kind !== "connected" || owner?.agentId !== agentId) return false;
       const preview = meetings.preview(owner, id, connection.revision, notes);
@@ -89,7 +125,8 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
   }
 
   async function bindTurn(paseo: PaseoApi, agentId: string, turnId: string | null) {
-    if (!turnId) return;
+    const meetings = runtime.peek();
+    if (!turnId || !meetings) return;
     const page = await paseo.agents.ref(agentId).timeline.refetch({
       projection: "projected", direction: "tail", limit: 1, wholeTurns: true,
     }).catch(() => undefined);
@@ -103,11 +140,13 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
   }
 
   async function read(paseo: PaseoApi, agentId: string, id: string | undefined, afterSeq: number | undefined, signal: AbortSignal, phase?: "live" | "original") {
+    const meetings = runtime.peek();
+    if (!meetings) return;
     const owner = await ownerFor(paseo, agentId);
-    const state = await connectionState();
+    const state = await connectionState(meetings);
     if (!owner?.turnId || owner.agentId !== agentId || state.kind !== "connected") return;
     const verify = async () => {
-      const current = await connectionState();
+      const current = await connectionState(meetings);
       const actual = await ownerFor(paseo, agentId);
       return current.kind === "connected" && current.revision === state.revision &&
         actual?.agentId === agentId && actual.botId === owner.botId && actual.turnId === owner.turnId;
@@ -115,7 +154,7 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
     if (meetings.awaitingTurn(agentId)) await bindTurn(paseo, agentId, owner.turnId);
     const page = await meetings.listen(owner, id, afterSeq, state.revision, signal, verify, phase);
     if (!page) return;
-    const again = " Call meeting_read again in this turn with the returned meetingId, phase=nextPhase and afterSeq=nextSeq.";
+    const again = ' Call bot_query again this turn with op "meeting_read" and args {meetingId, phase: nextPhase, afterSeq: nextSeq}.';
     let instruction: string;
     let skill: string | undefined;
     if (page.phase === "original" && "originalRead" in page) {
@@ -134,7 +173,7 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
       instruction = !page.final ? "Read the original file in order. Retain key points for the summary." + again
         : !page.originalRead ? "No verified original text. Report this and stop without inventing a summary."
         : (page.originalComplete ? "" : "Explicitly flag incomplete original coverage. ") +
-          "Publish one summary in " + language[page.output] + " using the supplied skill, then stop.";
+          "Publish one summary in " + language[page.output] + ' with bot_action op "meeting_publish" and args {meetingId, notes} using the supplied skill, then stop.';
     } else if ("batchComplete" in page && page.batchComplete) {
       instruction = (page.state === "active" ? modes[page.mode] : "Do not intervene.") +
         " End this turn now. Do not call meeting_read again. Recording continues in the background.";
@@ -156,6 +195,8 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
   }
 
   server.handle(transcriptChanges, async ({ id, agentId }, { paseo, push, signal }) => {
+    const meetings = runtime.peek();
+    if (!meetings) return;
     const owner = await ownerFor(paseo, agentId);
     if (!owner || signal.aborted) return;
     const unwatch = meetings.watch(owner, id, () => { void push({ changed: true }).catch(() => undefined); });
@@ -177,14 +218,22 @@ export function registerMeetingAgent(server: PluginServerContext, meetings: Retu
       return meeting ? { meeting } : {};
     }
     const { id, agentId, control, read } = input;
+    const meetings = runtime.peek();
+    if (!meetings) return {};
     const owner = await ownerFor(paseo, agentId);
     if (!owner) return {};
-    const state = await connectionState();
+    const requiresEnabled = control && ["start", "resume", "recheck", "reset"].includes(control.action);
+    if (requiresEnabled && !await enabled()) {
+      const meeting = meetings.status(owner, id);
+      return meeting ? { meeting: { ...meeting, connected: false } } : {};
+    }
+    const state = await connectionState(meetings);
     const revision = state.kind === "connected" ? state.revision : undefined;
     const verify = async () => {
-      const current = await connectionState();
+      const current = await connectionState(meetings);
       const actual = await ownerFor(paseo, agentId);
-      return revision !== undefined && current.kind === "connected" && current.revision === revision && actual?.botId === owner.botId;
+      return revision !== undefined && current.kind === "connected" && current.revision === revision && actual?.botId === owner.botId &&
+        (!requiresEnabled || await enabled());
     };
     let meeting = control ? await meetings.act(owner, id, control, revision, verify) : meetings.status(owner, id);
     if (!meeting) return {};

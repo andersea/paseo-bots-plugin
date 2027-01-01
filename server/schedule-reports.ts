@@ -2,7 +2,7 @@ import { join } from "node:path";
 import type { PaseoAgentHandle, PaseoAgentTimelineHandle } from "@getpaseo/client";
 import type { z } from "zod";
 import { SCHEDULE_RESULT_KIND, type scheduledResult } from "../shared/bots.ts";
-import { missingTimelineItems } from "./timeline.ts";
+import { missingTimelineItems, timelinePages } from "./timeline.ts";
 import { readJson, writeJson } from "./json-file.ts";
 
 type ReportTimeline = Pick<PaseoAgentTimelineHandle, "append" | "refetch">;
@@ -57,9 +57,7 @@ export async function readScheduleReportText(
 ) {
   if (!turnId && !startedAt) return "";
   const options = { limit: 1, wholeTurns: true, projection: "projected" } as const;
-  let page = await timeline.refetch({ ...options, direction: "tail" });
-  for (;;) {
-    if (page.error) throw new Error(page.error);
+  for await (const page of timelinePages(timeline, options)) {
     const entries = page.entries.filter((entry) =>
       (!turnId || entry.turnId === turnId) &&
       (!startedAt || entry.timestamp >= startedAt) &&
@@ -74,12 +72,8 @@ export async function readScheduleReportText(
       }
       return "";
     }
-    if ((!turnId && !endedAt) || !page.hasOlder || !page.startCursor ||
-        (startedAt && page.entries.every(({ timestamp }) => timestamp < startedAt))) {
-      if (requireTurn) throw new Error("The event run turn is not visible in its projected timeline");
-      return "";
-    }
-    page = await timeline.refetch({ ...options, direction: "before", cursor: page.startCursor });
-    if (page.reset && !page.error) throw new Error("The run timeline changed while reading its result");
+    if ((!turnId && !endedAt) || (startedAt && page.entries.every(({ timestamp }) => timestamp < startedAt))) break;
   }
+  if (requireTurn) throw new Error("The event run turn is not visible in its projected timeline");
+  return "";
 }

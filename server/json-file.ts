@@ -20,8 +20,9 @@ export async function writeJson(file: string, data: unknown, { indent, flush, si
     await writeFile(draft, JSON.stringify(data, null, indent), { mode: 0o600, flush, signal });
     signal?.throwIfAborted();
     await rename(draft, file);
-  } finally {
+  } catch (error) {
     await rm(draft, { force: true }).catch(() => undefined);
+    throw error;
   }
 }
 

@@ -1,16 +1,16 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { networkInterfaces, tmpdir } from "node:os";
+import { networkInterfaces } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { WebSocketServer } from "ws";
 import { localDaemon } from "../server/schedules.ts";
 
 test("local daemon credentials reach the daemon directly with a proxy set and no NO_PROXY", async (t) => {
-  const home = await mkdtemp(join(tmpdir(), "paseo-proxy-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const home = await tempDir(t);
   const credential = "test-local-credential";
   await writeFile(join(home, "local-credential"), credential);
   const shim = join(home, process.platform === "win32" ? "paseo.cmd" : "paseo");

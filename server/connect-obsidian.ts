@@ -177,24 +177,29 @@ export async function writeObsidian(credential: ObsidianCredential, change: Obsi
   }
 }
 
+const readTool = "read_obsidian_note";
+const searchTool = "search_obsidian_notes";
+const allowsTool = (name: string) => name === readTool || name === searchTool;
 export const obsidianProvider: ConnectProvider = {
+  allowsTool,
   async inspect() { return "ready"; },
   connectVault: connectObsidian,
-  async tools(_app, credential) {
+  async tools(credential) {
     if (credential.kind !== "obsidian") throw new ConnectError("reauthorize");
     const names = credential.vaults.map(v => v.account);
     const vault = z.enum(names);
     return [
-      { name: "search_obsidian_notes", description: "Search local Obsidian Markdown notes.",
+      { name: searchTool, description: "Search local Obsidian Markdown notes.",
         inputSchema: z.toJSONSchema(searchInput) },
-      { name: "read_obsidian_note", description: "Read a vault-relative Markdown note and return its version.",
+      { name: readTool, description: "Read a vault-relative Markdown note and return its version.",
         inputSchema: z.toJSONSchema(readInput.extend({ vault: names.length > 1 ? vault : vault.optional() })) },
     ];
   },
-  async read(_app, credential, name, args, { signal }) {
+  async read(credential, name, args, { signal }) {
+    if (!allowsTool(name)) throw new Error("CONNECT_TOOL_DENIED");
     if (credential.kind !== "obsidian") throw new ConnectError("reauthorize");
     try {
-      if (name === "read_obsidian_note") {
+      if (name === readTool) {
         const input = readInput.safeParse(args);
         if (!input.success) throw new Error("CONNECT_INVALID_ARGUMENTS");
         return await readObsidian(credential, input.data.path, signal, input.data.vault);

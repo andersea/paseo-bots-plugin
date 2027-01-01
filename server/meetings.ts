@@ -145,6 +145,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   function transition(run: Run, state: MeetingSnapshot["state"], issue?: MeetingSnapshot["issue"]) {
     run.view = { ...run.view, state, issue, version: run.view.version + 1 };
+    syncPoll();
     notifyTranscript(run);
     run.wake?.();
   }
@@ -631,7 +632,16 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
     }
   }
 
-  function ensurePoll() {
+  function needsPoll() {
+    return !disposed && active?.segment && ["active", "stopping", "stopFailed"].includes(active.view.state);
+  }
+
+  function syncPoll() {
+    if (!needsPoll()) {
+      if (interval) clearInterval(interval);
+      interval = undefined;
+      return;
+    }
     if (interval) return;
     interval = setInterval(() => { void poll().catch(() => undefined); }, options.pollMs ?? 1000) as unknown as NodeJS.Timeout;
     interval.unref();
@@ -673,11 +683,9 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
         }).catch(() => missing(run));
       });
       transition(run, "active");
-      ensurePoll();
     } catch (error) {
       if (error instanceof UnconfirmedStop) {
         run.segment = error.segment;
-        ensurePoll();
         run.stopFor = run.revoked ? "revoke" : fallback === "draft" ? "restart" : "pause";
         transition(run, "stopFailed", "stop");
       } else {
@@ -691,7 +699,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   let reading = false;
   async function poll() {
-    if (reading || !active || !["active", "stopping", "stopFailed"].includes(active.view.state)) return;
+    if (reading || !needsPoll()) return;
     reading = true;
     try {
       await queue(async () => {
@@ -853,7 +861,7 @@ export function createMeetings(driver: MeetingDriver, options: { pollMs?: number
 
   async function dispose() {
     disposed = true;
-    clearInterval(interval);
+    syncPoll();
     await revoke();
     if (active?.segment) await revoke();
     if (active?.segment) throw new Error("Meeting stop unconfirmed. Check the recording host.");

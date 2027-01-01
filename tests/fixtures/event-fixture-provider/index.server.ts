@@ -32,10 +32,14 @@ async function callTasks(servers: ProviderSessionConfig["mcpServers"], calls: un
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "Event fixture", version: "1" } });
   await rpc("notifications/initialized", {}, true);
   const { tools } = await rpc("tools/list", {});
-  const { name } = tools.find(({ name }: { name: string }) => name.endsWith("bot_tasks")) ?? {};
-  if (!name) throw new Error("Bot task tool missing");
+  const entry = (suffix: string) => tools.find(({ name }: { name: string }) => name.endsWith(suffix))?.name;
+  const name = entry("bot_action"), query = entry("bot_query");
+  if (!name || !query) throw new Error("Bot operation tools missing");
+  const result = await rpc("tools/call", { name: query, arguments: { op: "help", args: { op: "bot_tasks", action: "list" } } });
+  const help = result.structuredContent ?? JSON.parse(result.content[0].text);
+  if (help.tool !== "bot_action" || !help.input?.properties?.change) throw new Error("Missing task help");
   const results = [];
-  for (const change of calls) results.push(await rpc("tools/call", { name, arguments: { change } }));
+  for (const change of calls) results.push(await rpc("tools/call", { name, arguments: { op: "bot_tasks", args: { change } } }));
   return results;
 }
 

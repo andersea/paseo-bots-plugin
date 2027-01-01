@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { changedAgentConfigError, skillMarkdownPreview, textDiff } from "../client/review-content.ts";
 
-test("changing a model or permission does not clear a provider error", async () => {
-  const { changedAgentConfigError } = await import("../client/review-content.ts");
+test("changing a model or permission does not clear a provider error", () => {
   const previous = { provider: "codex", model: "old", modeId: "ask" };
-  assert.equal(changedAgentConfigError("botProviderUnavailable", previous, { ...previous, model: "new" }), false);
+  const changedModel = { ...previous, model: "new" };
+  assert.equal(changedAgentConfigError("botProviderUnavailable", previous, changedModel), false);
   assert.equal(changedAgentConfigError("botProviderUnavailable", previous, { ...previous, modeId: "auto" }), false);
   assert.equal(changedAgentConfigError("botProviderUnavailable", previous, { provider: "claude" }), true);
   assert.equal(changedAgentConfigError("botProviderUnavailable", previous, null), true);
-  assert.equal(changedAgentConfigError("botModelUnavailable", previous, { ...previous, model: "new" }), true);
-  assert.equal(changedAgentConfigError("botModeUnavailable", previous, { ...previous, model: "new" }), false);
+  assert.equal(changedAgentConfigError("botModelUnavailable", previous, changedModel), true);
+  assert.equal(changedAgentConfigError("botModeUnavailable", previous, changedModel), false);
 });
 
-test("edits show signed line changes and omit unchanged sections", async () => {
-  const { textDiff } = await import("../client/review-content.ts");
+test("edits show signed line changes and omit unchanged sections", () => {
   assert.deepEqual(textDiff(
     "name: weekly\ndescription: Before\n1\n2\n3\n4\n5\n6\n7\n8\nKeep the summary.\n",
     "name: weekly\ndescription: After\n1\n2\n3\n4\n5\n6\n7\n8\nKeep the summary.\nAdd next steps.\n",
@@ -32,8 +32,7 @@ test("edits show signed line changes and omit unchanged sections", async () => {
   ]);
 });
 
-test("Skill preview separates YAML metadata from Markdown instructions", async () => {
-  const { skillMarkdownPreview } = await import("../client/review-content.ts");
+test("Skill preview separates YAML metadata from Markdown instructions", () => {
   const markdown = "# Weekly review\r\n\r\n- Check today's items.\r\n---\r\n";
   assert.deepEqual(skillMarkdownPreview(
     "---\r\n{ name: weekly, description: Review weekly items, license: MIT }\r\n---\r\n" + markdown,

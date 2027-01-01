@@ -1,12 +1,9 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 
 async function setup(t) {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const { createStore } = await import("../server/store.ts");
   const store = createStore(root);
   const bot = await store.create({ name: "Event helper" });

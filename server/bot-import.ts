@@ -7,6 +7,7 @@ import { crc32 } from "node:zlib";
 import { fromBufferPromise, type Entry } from "yauzl";
 import { z } from "zod";
 import { profile, skillId } from "../shared/bots.ts";
+import { ProxyConnectionError, proxyFetch } from "./http-proxy.ts";
 import { readLocalSkill } from "./skills.ts";
 import { isWindowsDeviceName } from "./windows-filenames.ts";
 
@@ -41,7 +42,7 @@ const octopPath = /^\/octop\/market\/experts\/([a-z\d][\w.-]{0,80})\/([a-z\d][\w
 
 export const botImportErrors = [
   "BOT_IMPORT_INVALID_LINK", "BOT_IMPORT_UNSUPPORTED_SOURCE", "BOT_IMPORT_INVALID_OCTOP_LINK",
-  "BOT_IMPORT_INVALID_OPENBOT_LINK", "BOT_IMPORT_DOWNLOAD_FAILED", "BOT_IMPORT_INVALID_PACKAGE", SAVE_FAILED,
+  "BOT_IMPORT_INVALID_OPENBOT_LINK", "BOT_IMPORT_DOWNLOAD_FAILED", "BOT_IMPORT_PROXY_FAILED", "BOT_IMPORT_INVALID_PACKAGE", SAVE_FAILED,
   "BOT_IMPORT_EXPIRED", "BOT_IMPORT_LIMIT",
 ] as const;
 
@@ -50,7 +51,7 @@ export function importBudget() {
 }
 type ImportBudget = ReturnType<typeof importBudget>;
 
-async function download(url: URL, request: typeof fetch, signal: AbortSignal, budget: ImportBudget) {
+async function download(url: URL, request: typeof proxyFetch, signal: AbortSignal, budget: ImportBudget) {
   try {
     const response = await request(url, {
       redirect: "error", signal: signal as RequestInit["signal"],
@@ -79,7 +80,8 @@ async function download(url: URL, request: typeof fetch, signal: AbortSignal, bu
       await reader.cancel();
       reader.releaseLock();
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof ProxyConnectionError) throw new Error("BOT_IMPORT_PROXY_FAILED");
     throw new Error("BOT_IMPORT_DOWNLOAD_FAILED");
   }
 }
@@ -231,7 +233,7 @@ async function preparePackage<T>(read: () => Promise<T>) {
   }
 }
 
-async function importOctop(source: string, url: URL, request: typeof fetch, deadline: AbortSignal) {
+async function importOctop(source: string, url: URL, request: typeof proxyFetch, deadline: AbortSignal) {
   const path = octopPath.exec(url.pathname);
   if (!path || url.protocol !== "https:" || url.username || url.password || url.port || url.hash) {
     throw new Error("BOT_IMPORT_INVALID_OCTOP_LINK");
@@ -242,7 +244,7 @@ async function importOctop(source: string, url: URL, request: typeof fetch, dead
   return preparePackage(() => readOctop(archive, path[1], source, signal, budget));
 }
 
-async function importOpenBot(source: string, url: URL, request: typeof fetch, deadline: AbortSignal, input: string) {
+async function importOpenBot(source: string, url: URL, request: typeof proxyFetch, deadline: AbortSignal, input: string) {
   const [, authority, rawPath] = /^https:\/\/([^/?#]+)(\/[^?#]*)$/i.exec(input) ?? [];
   const match = rawPath && openBotPath.exec(rawPath);
   if (!match || authority?.toLowerCase() !== url.hostname || url.pathname !== rawPath || url.origin !== openBotOrigin) {
@@ -302,8 +304,8 @@ function parseLink(link: string) {
 type Scope = { botId: string; agentId: string };
 const sameScope = (a: Scope, b: Scope) => a.botId === b.botId && a.agentId === b.agentId;
 
-export function createBotImports({ request = fetch, ttl = 30 * 60_000, signal }: {
-  request?: typeof fetch; ttl?: number; signal?: AbortSignal;
+export function createBotImports({ request = proxyFetch, ttl = 30 * 60_000, signal }: {
+  request?: typeof proxyFetch; ttl?: number; signal?: AbortSignal;
 } = {}) {
   const downloads = new Map<string, AbortController>();
   const stages = new Map<string, {

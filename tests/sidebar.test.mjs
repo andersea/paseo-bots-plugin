@@ -1,12 +1,12 @@
 import { strict as assert } from "node:assert";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import * as query from "@tanstack/react-query";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import ts from "typescript";
+import { build } from "esbuild";
 
 const { QueryClient, QueryClientProvider } = query;
 const require = createRequire(import.meta.url);
@@ -34,10 +34,46 @@ const translator = (key) => key;
 const element = (tag) => ({ children, accessibilityLabel, accessibilityState, "aria-selected": selected, "aria-checked": checked, testID }) => createElement(tag, {
   "aria-label": accessibilityLabel, "aria-selected": selected ?? accessibilityState?.selected, "aria-checked": checked, "data-testid": testID,
 }, children);
+const listKey = ["assistants", "list"];
 const cache = new QueryClient();
-cache.setQueryData(["assistants", "list"], { bots: [fixture] });
+const setBots = bots => cache.setQueryData(listKey, { bots });
+
+beforeEach(() => { setBots([fixture]); });
+afterEach(() => {
+  cache.clear();
+  pressHandlers.clear();
+  pressStyles.clear();
+  shortcutHandlers.clear();
+  hostSummaries.splice(1);
+  requests.length = 0;
+  sidebarAgents = [];
+  focusedComposers = [];
+  agentStatus = agentAttentionReason = null;
+  sidebarSettings = openBotRequest = updateBot = effects = onAssistantChange = undefined;
+});
+
+function mockBrowser(t, globals) {
+  for (const [name, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
+  }
+}
+
+function renderWith(client, Component, props) {
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Component, props)));
+}
+
+function mount(render) {
+  effects = [];
+  const html = render();
+  const cleanups = effects.map(effect => effect());
+  effects = undefined;
+  return { html, unmount: () => cleanups.forEach(cleanup => cleanup?.()) };
+}
+
 const stubs = {
-  react: { ...require("react"), useEffect(effect, deps) { if (!focusedComposers.length || deps?.includes(focusedComposers[0])) effects?.push(effect); }, useState(initial) {
+  react: { ...require("react"), useEffect(effect) { effects?.push(effect); }, useState(initial) {
     const state = useState(initial);
     if (sidebarSettings && initial === null) return [sidebarSettings.value, (value) => { sidebarSettings.value = value; }];
     return state;
@@ -90,35 +126,66 @@ const stubs = {
   },
   "react-native": { Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 1440, height: 960 }),
     View: element("div"), Text: element("span"), Image: element("img"), ActivityIndicator: element("span"), ScrollView: element("section"),
-    Animated: { View: element("div"), Value: class { interpolate() { return "0deg"; } }, ValueXY: class {} },
+    AccessibilityInfo: { addEventListener: () => ({ remove() {} }), isReduceMotionEnabled: async () => false },
+    Easing: { out: value => value },
+    Animated: { View: element("div"), Value: class { interpolate() { return "0deg"; } }, ValueXY: class {},
+      timing: () => ({ start() {}, stop() {} }) },
     PanResponder: { create: () => ({ panHandlers: {} }) },
     Pressable: ({ onPress, ...props }) => {
-    pressHandlers.set(props.accessibilityLabel, onPress);
-    const style = typeof props.style === "function" ? props.style({pressed: false}) : props.style;
-    pressStyles.set(props.accessibilityLabel, style);
-    return element("button")({ ...props, children: typeof props.children === "function"
-      ? props.children({ pressed: false, hovered: false, focused: false }) : props.children });
-  } },
+      const idle = { pressed: false, hovered: false, focused: false };
+      pressHandlers.set(props.accessibilityLabel, onPress);
+      pressStyles.set(props.accessibilityLabel, typeof props.style === "function" ? props.style(idle) : props.style);
+      return element("button")({ ...props, children: typeof props.children === "function" ? props.children(idle) : props.children });
+    },
+  },
 };
-const sharedModules = new Map();
-function loadModule(path, modules = sharedModules) {
-  const file = [path, path + ".ts", path + ".tsx"].find((candidate) => ts.sys.fileExists(candidate));
-  if (!file) throw new Error("Missing plugin source: " + path);
-  if (file.endsWith(".json")) return JSON.parse(readFileSync(file, "utf8"));
-  if (modules.has(file)) return modules.get(file).exports;
+// Compile once. Each host evaluates the same bundle with its own module state.
+const { outputFiles } = await build({
+  stdin: { resolveDir: resolve(import.meta.dirname, ".."), contents: `
+    export { BotPluginSettings, queuedSettingsPatch } from "./client/approval-settings";
+    export { AgentSelect } from "./client/bot-agent-settings";
+    export { readFocusedAgentKey, subscribeToAgentFocus } from "./client/bot-shortcuts";
+    export { Collection } from "./client/collection";
+    export { ConnectSettings } from "./client/connect";
+    export { connectAssistantHost, useTeamCall, fetchAssistantList, useAssistantList, sidebarOrder,
+      useAssistantData, useAssistantChanges, assistantErrorKey } from "./client/data";
+    export { EventTaskEditor, EventTaskList } from "./client/event-tasks";
+    export { GitHubEventSelect } from "./client/github-event-select";
+    export { MailCard } from "./client/mail-card";
+    export { MailSettingsLink, MailManagement, setMailSettingsNavigation } from "./client/mail-settings";
+    export { registerMeetingConsole, MeetingRecapCard, MeetingCard, Transcript } from "./client/meetings";
+    export { ObsidianReview } from "./client/obsidian-review";
+    export { ReviewDialog } from "./client/review-dialog";
+    export { DialogReviewContent } from "./client/review-panel";
+    export { Select } from "./client/rnr/select";
+    export { ScheduledResult } from "./client/schedule-result";
+    export { AssistantSettings } from "./client/settings";
+    export { AssistantSidebar } from "./client/sidebar";
+    export { SidebarClient } from "./client/sidebar-host";
+    export { translations } from "./client/strings";
+    export { TeamRow, teamTiles } from "./client/teams";
+    export { default as contribute } from "./index.client";
+    export { profile } from "./shared/bots";
+  ` },
+  bundle: true, platform: "node", target: "node22", format: "cjs", jsx: "automatic", packages: "external", write: false,
+});
+const evaluate = new Function("module", "require", outputFiles[0].text);
+function loadPlugin(modules = stubs) {
   const module = { exports: {} };
-  modules.set(file, module);
-  const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-    fileName: file,
-  });
-  const resolveImport = (name) => name.startsWith(".") ? loadModule(resolve(dirname(file), name), modules) : stubs[name] ?? require(name);
-  new Function("require", "module", "exports", outputText)(resolveImport, module, module.exports);
+  evaluate(module, name => modules[name] ?? require(name));
   return module.exports;
 }
+const {
+  AgentSelect, AssistantSettings, AssistantSidebar, BotPluginSettings, Collection, ConnectSettings,
+  DialogReviewContent, EventTaskEditor, EventTaskList, GitHubEventSelect, MailCard, MailManagement,
+  MeetingCard, MeetingRecapCard, ObsidianReview, ReviewDialog, ScheduledResult, Select, SidebarClient,
+  TeamRow, Transcript, assistantErrorKey, connectAssistantHost, contribute, fetchAssistantList, profile,
+  queuedSettingsPatch, readFocusedAgentKey, setMailSettingsNavigation, sidebarOrder,
+  subscribeToAgentFocus, teamTiles, translations, useAssistantChanges, useAssistantData,
+  useAssistantList, useTeamCall,
+} = loadPlugin();
 
 test("registers the assistant list in the default sidebar", () => {
-  const contribute = loadModule(resolve(import.meta.dirname, "../index.client")).default;
   const registered = [];
   const client = new Proxy({
     paseo: { hosts: { list: async () => ({ self: { serverId: "registration-test" }, hosts: [] }) } },
@@ -140,19 +207,15 @@ test("registers the assistant list in the default sidebar", () => {
 test("switching Web hosts retains one sidebar, routes actions to the active host and survives owner removal", async (t) => {
   const hosts = ["office", "home"].map(serverId => ({ serverId, label: serverId, status: "online" }));
   const location = { pathname: "/" };
-  for (const [name, value] of Object.entries({ location, document: { querySelector: () => null } })) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { configurable: true, value });
-    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
-  }
+  mockBrowser(t, { location, document: { querySelector: () => null } });
   t.mock.method(stubs["@getpaseo/plugin/client"], "useHosts", () => hosts);
   t.mock.method(stubs.react, "useSyncExternalStore", (_, read) => read());
   const sidebars = new Map();
   const opened = [];
-  const officeModules = new Map();
+  const office = loadPlugin();
   const homeComposer = { agent: { metadata: { "personal-assistants.bot-id": "primary" } } };
   function install(id) {
-    const contribute = loadModule(resolve(import.meta.dirname, "../index.client"), id === "office" ? officeModules : new Map()).default;
+    const { contribute } = id === "office" ? office : loadPlugin();
     return contribute(new Proxy({
       paseo: { hosts: { list: async () => ({ self: { serverId: id }, hosts }) } },
       subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
@@ -161,7 +224,6 @@ test("switching Web hosts retains one sidebar, routes actions to the active host
       openSettings(screen) { opened.push([id, screen]); },
     }, { get: (target, name) => target[name] ?? (() => () => {}) }));
   }
-  const { connectAssistantHost } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const { cache: shared } = connectAssistantHost({});
   shared.setQueryData(["assistants", "list"], { bots: [
     { ...fixture, hostId: "office" }, { ...fixture, name: "June", hostId: "home" },
@@ -170,7 +232,7 @@ test("switching Web hosts retains one sidebar, routes actions to the active host
   const removeOffice = install("office");
   const removeHome = install("home");
   t.after(() => { if (sidebars.has("office")) removeOffice(); if (sidebars.has("home")) removeHome(); });
-  await new Promise(resolve => setImmediate(resolve));
+  await setImmediate();
   assert.deepEqual([...sidebars.keys()], ["office"]);
   const sidebar = sidebars.get("office");
   for (const id of ["office", "home", "office"]) {
@@ -183,9 +245,8 @@ test("switching Web hosts retains one sidebar, routes actions to the active host
     pressHandlers.get("openPluginSettings")();
   }
   assert.deepEqual(opened, [["office", "approvals"], ["home", "approvals"], ["office", "approvals"]]);
-  const { MailSettingsLink } = loadModule(resolve(import.meta.dirname, "../client/mail-settings"), officeModules);
   pressHandlers.clear();
-  renderToStaticMarkup(createElement(MailSettingsLink, { theme, t: translator, hostId: "home" }));
+  renderToStaticMarkup(createElement(office.MailSettingsLink, { theme, t: translator, hostId: "home" }));
   pressHandlers.get("mailOpenSettings")();
   assert.deepEqual(opened.at(-1), ["home", "approvals"]);
   removeOffice();
@@ -195,8 +256,6 @@ test("switching Web hosts retains one sidebar, routes actions to the active host
 });
 
 test("a new Team and its stop action use the focused installation even without a Team ID", async () => {
-  const { SidebarClient } = loadModule(resolve(import.meta.dirname, "../client/sidebar-host"));
-  const { useTeamCall } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const calls = [];
   const home = { rpc: async (contract, input) => { calls.push([contract.name, input]); return {}; } };
   let run;
@@ -214,7 +273,6 @@ test("a new Team and its stop action use the focused installation even without a
 });
 
 test("registers and disposes native shortcut actions and editable bindings", () => {
-  const contribute = loadModule(resolve(import.meta.dirname, "../index.client")).default;
   const actions = new Set();
   const bindings = new Map();
   const dispose = contribute(new Proxy({
@@ -241,114 +299,76 @@ test("registers and disposes native shortcut actions and editable bindings", () 
 });
 
 function renderSidebar(options = {}, client = cache) {
-  const { AssistantSidebar } = loadModule(resolve(import.meta.dirname, "../client/sidebar"));
-  return renderToStaticMarkup(createElement(QueryClientProvider, { client },
-    createElement(AssistantSidebar, {
-      theme, layout: layouts, host: { id: "host", label: "Host" }, currentScreen: null, openScreen() {}, ...options,
-    }),
-  ));
+  pressStyles.clear();
+  pressHandlers.clear();
+  shortcutHandlers.clear();
+  return renderWith(client, AssistantSidebar, {
+    theme, layout: layouts, host: { id: "host", label: "Host" }, currentScreen: null, openScreen() {}, ...options,
+  });
 }
 
-test("renders the Bot grid inline inside the default sidebar item", () => {
-  assert.match(renderSidebar(), /Ally/);
-});
-
-test("a Team reply opens its own member session from the author control", async () => {
-  const { TeamRow } = loadModule(resolve(import.meta.dirname, "../client/teams"));
-  const sdk = stubs["@getpaseo/plugin/client"];
-  const original = sdk.useRpc;
+function teamRow(t) {
   const client = new QueryClient();
-  const calls = [];
-  const visits = [];
-  const post = { id: "reply", author: fixture, agentId: "child-a", at: 100, text: "Reviewed.", role: "Review" };
-  const quote = { id: "question", author: { ...fixture, name: "Research" }, agentId: "child-b", text: "Ready?" };
-  client.setQueryData(["team-row", "host", "main", "reply"], { post, quote });
-  sdk.useRpc = () => async input => {
+  t.after(() => client.clear());
+  const calls = [], visits = [];
+  t.mock.method(stubs["@getpaseo/plugin/client"], "useRpc", () => async input => {
     calls.push(input);
     return { main: input.target };
-  };
-  try {
-    pressHandlers.clear();
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(TeamRow, { host: { id: "host" }, theme, agentId: "main", item: { data: { kind: "post", id: "reply" } },
-        navigate: id => visits.push(id) })));
-    assert.match(markup, /<button aria-label="Ally · teamDetails">.*<span>Ally<\/span>.*?<\/button>/);
-    assert.match(markup, /Research.*Ready\?/);
-    assert.equal(markup.split("Reviewed.").length, 2);
-    await pressHandlers.get("Ally · teamDetails")();
-    assert.deepEqual(calls, [{ op: "child", main: "main", id: "reply", target: "child-a" }]);
-    assert.deepEqual(visits, ["child-a"]);
-  } finally {
-    sdk.useRpc = original;
-    pressHandlers.clear();
-    client.clear();
+  });
+  function render(kind, id) {
+    return renderWith(client, TeamRow, {
+      host: { id: "host" }, theme, agentId: "main", item: { data: { kind, id } }, navigate: id => visits.push(id),
+    });
   }
+  function post(message, quote) {
+    client.setQueryData(["team-row", "host", "main", message.id], { post: { author: fixture, at: 100, ...message }, quote });
+    return render("post", message.id);
+  }
+  return { client, calls, visits, render, post };
+}
+
+test("a Team reply opens its own member session from the author control", async t => {
+  const { post, calls, visits } = teamRow(t);
+  const markup = post({ id: "reply", agentId: "child-a", text: "Reviewed.", role: "Review" },
+    { id: "question", author: { ...fixture, name: "Research" }, agentId: "child-b", text: "Ready?" });
+  assert.match(markup, /<button aria-label="Ally · teamDetails">.*<span>Ally<\/span>.*?<\/button>/);
+  assert.match(markup, /Research.*Ready\?/);
+  assert.equal(markup.split("Reviewed.").length, 2);
+  await pressHandlers.get("Ally · teamDetails")();
+  assert.deepEqual(calls, [{ op: "child", main: "main", id: "reply", target: "child-a" }]);
+  assert.deepEqual(visits, ["child-a"]);
 });
 
-test("a Team reply previews a multiline question on one line and keeps the full accessible quote", () => {
-  const { TeamRow } = loadModule(resolve(import.meta.dirname, "../client/teams"));
-  const client = new QueryClient();
-  const post = { id: "reply", author: fixture, at: 100, text: "青竹926" };
-  const quote = { id: "question", author: { ...fixture, name: "小保安" }, text: "小博士，\n请核对代号。" };
-  client.setQueryData(["team-row", "host", "main", "reply"], { post, quote });
-  try {
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(TeamRow, { host: { id: "host" }, theme, agentId: "main", item: { data: { kind: "post", id: "reply" } } })));
-    assert.match(markup, /小保安[\s\S]*小博士， 请核对代号。.*<\/button>.*<article>青竹926<\/article>/);
-    assert.ok(pressHandlers.has("小保安 · teamQuote · 小博士，\n请核对代号。"));
-  } finally {
-    pressHandlers.clear();
-    client.clear();
-  }
-});
+test("a one-line Team quote keeps its full accessible text and highlights the original with reduced motion", t => {
+  const { post } = teamRow(t);
+  const markup = post({ id: "reply", text: "青竹926" },
+    { id: "question", author: { ...fixture, name: "小保安" }, text: "小博士，\n请核对代号。" });
+  assert.match(markup, /小保安[\s\S]*小博士， 请核对代号。.*<\/button>.*<article>青竹926<\/article>/);
 
-test("selecting a Team quote highlights the original and respects reduced motion", () => {
-  const { TeamRow } = loadModule(resolve(import.meta.dirname, "../client/teams"));
-  const client = new QueryClient();
-  const post = { id: "reply", author: fixture, at: 100, text: "Reviewed." };
-  const quote = { id: "question", author: { ...fixture, name: "Research" }, text: "Ready?" };
-  client.setQueryData(["team-row", "host", "main", "reply"], { post, quote });
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
-  const scrolls = [];
-  const highlights = [];
+  const scrolls = [], highlights = [];
   let reduced = false;
-  try {
-    pressHandlers.clear();
-    renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(TeamRow, { host: { id: "host" }, theme, agentId: "main", item: { data: { kind: "post", id: "reply" } } })));
-    Object.defineProperty(globalThis, "document", { configurable: true, value: {
-      getElementById: id => id === "team-question" ? {
-        ownerDocument: { defaultView: { matchMedia: () => ({ matches: reduced }) } },
-        scrollIntoView: options => scrolls.push(options),
-        animate: frames => highlights.push(frames),
-      } : null,
-    } });
-    const selectQuote = pressHandlers.get("Research · teamQuote · Ready?");
-    selectQuote();
-    reduced = true;
-    selectQuote();
-    assert.deepEqual(scrolls, [{ block: "center", behavior: "smooth" }, { block: "center", behavior: "instant" }]);
-    assert.equal(highlights.length, 2);
-  } finally {
-    if (previous) Object.defineProperty(globalThis, "document", previous);
-    else delete globalThis.document;
-    pressHandlers.clear();
-    client.clear();
-  }
+  mockBrowser(t, { document: {
+    getElementById: id => id === "team-question" ? {
+      ownerDocument: { defaultView: { matchMedia: () => ({ matches: reduced }) } },
+      scrollIntoView: options => scrolls.push(options),
+      animate: frames => highlights.push(frames),
+    } : null,
+  } });
+  const selectQuote = pressHandlers.get("小保安 · teamQuote · 小博士，\n请核对代号。");
+  selectQuote();
+  reduced = true;
+  selectQuote();
+  assert.deepEqual(scrolls, [{ block: "center", behavior: "smooth" }, { block: "center", behavior: "instant" }]);
+  assert.equal(highlights.length, 2);
 });
 
-test("a Team question keeps a single inline mention with its Markdown body", () => {
-  const { TeamRow } = loadModule(resolve(import.meta.dirname, "../client/teams"));
-  const client = new QueryClient();
+test("a Team question keeps a single inline mention with its Markdown body", t => {
+  const { post } = teamRow(t);
   for (const text of ["Check **permissions**?", "@Research Check **permissions**?"]) {
-    const post = { id: "ask", author: fixture, at: 100, text, target: { ...fixture, name: "Research" } };
-    client.setQueryData(["team-row", "host", "main", "ask"], { post });
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(TeamRow, { host: { id: "host" }, theme, agentId: "main", item: { data: { kind: "post", id: "ask" } } })));
+    const markup = post({ id: "ask", text, target: { ...fixture, name: "Research" } });
     assert.match(markup, /<article>[^<]*@Research[^<]*Check \*\*permissions\*\*\?<\/article>/);
     assert.equal(markup.split("@Research").length, 2);
   }
-  client.clear();
 });
 
 test("a sidebar without a snapshot keeps loading after the first list request fails", async () => {
@@ -372,7 +392,6 @@ test("a background host failure leaves cached assistants visible without a list 
 });
 
 test("switching the sidebar host keeps both rosters and archives and opens the owning Team chat", async () => {
-  const { fetchAssistantList, connectAssistantHost } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const client = new QueryClient();
   const archivedAt = "2026-12-14T00:00:00.000Z";
   const home = { serverId: "home", label: "Home", status: "online" };
@@ -395,14 +414,13 @@ test("switching the sidebar host keeps both rosters and archives and opens the o
     for (const directory of [hosts, [...hosts].reverse()]) {
       const list = await fetchAssistantList(calls, directory);
       client.setQueryData(["assistants", "list"], list);
-      pressHandlers.clear();
       const markup = renderSidebar({ host: { id: directory[0].serverId }, openScreen: event => visits.push(event.params) }, client);
       assert.match(markup, /June.*Ally.*Garden.*Studio/);
       assert.match(markup, /archivedBots \(3\)/);
       assert.doesNotMatch(markup, /Atlas|Orion|Alumni/);
     }
     pressHandlers.get("teamLabel")();
-    await new Promise(resolve => setImmediate(resolve));
+    await setImmediate();
     assert.deepEqual(visits, [{ agentId: "studio-chat", serverId: "host" }]);
     client.setQueryData(["teams", "host"], { teams: [] });
     const cleared = renderSidebar({ host: { id: "home" } }, client);
@@ -415,7 +433,6 @@ test("switching the sidebar host keeps both rosters and archives and opens the o
 });
 
 test("a fresh device can see a linked host's offline Teams and archived Bots until the owner responds", async () => {
-  const { fetchAssistantList } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const client = new QueryClient();
   const archivedAt = "2026-12-14T00:00:00.000Z";
   const peer = { hostId: "peer", offline: true };
@@ -425,63 +442,58 @@ test("a fresh device can see a linked host's offline Teams and archived Bots unt
     bots: [fixture, { ...fixture, ...peer, name: "Atlas", archivedAt }],
     teamPreviews: [studio, { ...studio, id: "past", name: "Alumni", archivedAt }],
   };
-  const key = ["assistants", "list"];
   const calls = new Map([["host", async () => cached]]);
   const offline = await fetchAssistantList(calls, hostSummaries);
-  client.setQueryData(key, offline);
+  client.setQueryData(listKey, offline);
   const markup = renderSidebar({}, client);
   assert.match(markup, /Studio · offline/);
   assert.match(markup, /archivedBots \(2\)/);
   assert.doesNotMatch(markup, /Atlas|Alumni|Studio · settings/);
   calls.set("peer", async () => ({ bots: [] }));
-  client.setQueryData(key, await fetchAssistantList(calls, hostSummaries, offline));
+  client.setQueryData(listKey, await fetchAssistantList(calls, hostSummaries, offline));
   client.setQueryData(["teams", "peer"], { teams: [] });
   assert.doesNotMatch(renderSidebar({}, client), /Studio|archivedBots/);
   client.clear();
 });
 
 test("opening a chat reuses a fresh sidebar list and still refreshes after a change", async () => {
-  const { useAssistantList } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const client = new QueryClient();
-  const queryKey = ["assistants", "list"];
-  client.setQueryData(queryKey, { bots: [fixture] });
+  client.setQueryData(listKey, { bots: [fixture] });
   function Chat() {
     const list = useAssistantList({ call: async () => ({ bots: [fixture] }) }, "host", hostSummaries);
     return list.isFetching ? "fetching" : list.data.bots[0].name;
   }
-  const open = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Chat)));
+  const open = () => renderWith(client, Chat);
   assert.equal(open(), "Ally");
-  await client.invalidateQueries({ queryKey });
+  await client.invalidateQueries({ queryKey: listKey });
   assert.equal(open(), "fetching");
   client.clear();
 });
 
-test("a fresh sidebar cache restores the last successful list from local storage", () => {
-  const { connectAssistantHost } = loadModule(resolve(import.meta.dirname, "../client/data"));
+test("a fresh sidebar cache restores the last successful list from local storage", t => {
   const stored = new Map();
-  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  mockBrowser(t, { localStorage: {
     getItem: (key) => stored.get(key) ?? null,
     setItem: (key, value) => stored.set(key, value),
   } });
   const { cache: firstSession, disconnect } = connectAssistantHost({});
-  const key = ["assistants", "list"];
+  const reopen = host => renderSidebar(host ? { host } : {}, new QueryClient());
   try {
-    firstSession.setQueryData(key, {
+    firstSession.setQueryData(listKey, {
       bots: [{ ...fixture, primary: true, agentId: null, role: "Private instructions", running: true }],
       registeredHostIds: ["host"],
     });
-    const markup = renderSidebar({}, new QueryClient());
+    const markup = reopen();
     assert.match(markup, /aria-label="Ally"/);
     assert.doesNotMatch(markup, /aria-label="loading"|paseo-bot-status-running/);
     assert.doesNotMatch([...stored.values()].join(), /Private instructions/);
-    assert.doesNotMatch(renderSidebar({ host: { id: "another-host", label: "Other" } }, new QueryClient()), /Ally/);
+    assert.doesNotMatch(reopen({ id: "another-host", label: "Other" }), /Ally/);
 
-    const [listKey, saved] = [...stored][0];
+    const [storageKey, saved] = [...stored][0];
     const incomplete = JSON.parse(saved);
     delete incomplete.bots[0].archivedAt;
-    stored.set(listKey, JSON.stringify(incomplete));
-    assert.doesNotMatch(renderSidebar({}, new QueryClient()), /aria-label="Ally"/);
+    stored.set(storageKey, JSON.stringify(incomplete));
+    assert.doesNotMatch(reopen(), /aria-label="Ally"/);
 
     const archivedAt = "2026-12-14T00:00:00.000Z";
     const ally = { ...fixture, primary: true, agentId: null };
@@ -494,136 +506,121 @@ test("a fresh sidebar cache restores the last successful list from local storage
       teams: [studio, { ...studio, id: "91ca87cb-17af-4b46-b442-ddfc68c395f4", name: "PastTeam", archivedAt }],
       sessions: [{ team: studio.id, main: "Private chat", running: true, tasks: [], approvals: {} }],
     });
-    firstSession.setQueryData(key, { bots: [ally, river, retired], registeredHostIds: ["host", "peer"] });
-    const warm = renderSidebar({}, new QueryClient());
+    firstSession.setQueryData(listKey, { bots: [ally, river, retired], registeredHostIds: ["host", "peer"] });
+    const warm = reopen();
     assert.match(warm, /Studio/);
     assert.match(warm, /aria-label="teamLabel"/);
     assert.match(warm, /archivedBots \(2\)/);
     assert.doesNotMatch(warm, /Retired|PastTeam|paseo-bot-status-running/);
     assert.doesNotMatch([...stored.values()].join(), /Private/);
-    const linked = renderSidebar({ host: { id: "peer", label: "Peer" } }, new QueryClient());
+    const linked = reopen({ id: "peer", label: "Peer" });
     assert.match(linked, /Studio · offline/);
     assert.match(linked, /archivedBots \(2\)/);
-    firstSession.setQueryData(key, { bots: [], registeredHostIds: ["peer"] });
-    assert.doesNotMatch(renderSidebar({ host: { id: "peer", label: "Peer" } }, new QueryClient()), /Studio/);
-    firstSession.setQueryData(key, { bots: [ally, river, retired], registeredHostIds: ["host"] });
+    firstSession.setQueryData(listKey, { bots: [], registeredHostIds: ["peer"] });
+    assert.doesNotMatch(reopen({ id: "peer", label: "Peer" }), /Studio/);
+    firstSession.setQueryData(listKey, { bots: [ally, river, retired], registeredHostIds: ["host"] });
     firstSession.setQueryData(teamKey, { teams: [] });
-    const cleared = renderSidebar({}, new QueryClient());
+    const cleared = reopen();
     assert.doesNotMatch(cleared, /Studio/);
     assert.match(cleared, /archivedBots \(1\)/);
 
-    firstSession.setQueryData(key, { bots: [], registeredHostIds: ["host"] });
-    const empty = renderSidebar({}, new QueryClient());
+    firstSession.setQueryData(listKey, { bots: [], registeredHostIds: ["host"] });
+    const empty = reopen();
     assert.doesNotMatch(empty, /Ally|aria-label="loading"/);
   } finally {
     disconnect();
-    firstSession.removeQueries({ queryKey: key });
+    firstSession.removeQueries({ queryKey: listKey });
     firstSession.removeQueries({ queryKey: ["teams", "host"] });
-    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
-    else delete globalThis.localStorage;
   }
 });
 
 test("uses the selected Bot's host alias when two hosts share a machine name and Bot ID", () => {
-  const key = ["assistants", "list"];
   sidebarSettings = { value: null };
   const remote = { ...fixture, name: "Remote Ally", portrait: "pudding", hostId: "remote" };
   const details = ["assistants", remote.id, "details", remote.hostId];
   hostSummaries.push({ serverId: "remote", label: "公司", status: "online" });
-  try {
-    cache.setQueryData(key, { bots: [fixture, remote] });
-    cache.setQueryData(details, { bot: remote });
-    renderSidebar({ layout: { compact: true, platform: "ios" } });
-    pressHandlers.get("Remote Ally · settings")();
-    const markup = renderSidebar();
-    assert.match(markup, /aria-label="Remote Ally · 公司"/);
-    assert.match(markup, /aria-label="pudding" aria-selected="true"/);
-  } finally {
-    sidebarSettings = undefined;
-    hostSummaries.pop();
-    cache.removeQueries({ queryKey: details });
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([fixture, remote]);
+  cache.setQueryData(details, { bot: remote });
+  renderSidebar({ layout: { compact: true, platform: "ios" } });
+  pressHandlers.get("Remote Ally · settings")();
+  const markup = renderSidebar();
+  assert.match(markup, /aria-label="Remote Ally · 公司"/);
+  assert.match(markup, /aria-label="pudding" aria-selected="true"/);
 });
 
 test("shows running, then unread completion, then no badge after viewing", () => {
-  const key = ["assistants", "list"];
   const bot = { ...fixture, agentId: opened.id, unread: { id: "turn", failed: false } };
-  try {
-    cache.setQueryData(key, { bots: [bot] });
-    agentStatus = "running";
-    assert.match(renderSidebar(), /paseo-bot-status-running/);
-    assert.doesNotMatch(renderSidebar(), /paseo-bot-status-finished/);
-    agentStatus = "idle";
-    assert.match(renderSidebar(), /paseo-bot-status-finished/);
-    cache.setQueryData(key, { bots: [{ ...bot, unread: undefined }] });
-    assert.doesNotMatch(renderSidebar(), /paseo-bot-status-/);
-  } finally {
-    cache.setQueryData(key, { bots: [fixture] });
-    agentStatus = null;
-  }
+  setBots([bot]);
+  agentStatus = "running";
+  const running = renderSidebar();
+  assert.match(running, /paseo-bot-status-running/);
+  assert.doesNotMatch(running, /paseo-bot-status-finished/);
+  agentStatus = "idle";
+  assert.match(renderSidebar(), /paseo-bot-status-finished/);
+  setBots([{ ...bot, unread: undefined }]);
+  assert.doesNotMatch(renderSidebar(), /paseo-bot-status-/);
 });
 
-test("running Bots look around unless motion is reduced or a review needs attention", () => {
-  const key = ["assistants", "list"];
+test("running Bots look around unless motion is reduced or a review needs attention", t => {
   const { Animated } = stubs["react-native"];
   const original = Animated.View;
-  const matchMedia = globalThis.matchMedia;
   let gaze;
-  Animated.View = (props) => {
+  t.mock.method(Animated, "View", props => {
     for (const transform of props.style?.transform ?? []) {
       if (transform.translateX) gaze = transform.translateX;
     }
     return original(props);
-  };
-  try {
-    cache.setQueryData(key, { bots: [{ ...fixture, agentId: opened.id }] });
-    agentStatus = "running";
-    assert.match(renderSidebar(), /paseo-bot-status-running-ring/);
-    assert.ok(gaze);
-    gaze = undefined;
-    renderSidebar({ reviewScopes: new Map([[opened.id, { draftIds: ["approval"] }]]) });
-    assert.equal(gaze, undefined);
-    globalThis.matchMedia = (query) => ({ matches: query === "(prefers-reduced-motion: reduce)" });
-    assert.match(renderSidebar(), /paseo-bot-status-running-ring/);
-    assert.equal(gaze, undefined);
-  } finally {
-    Animated.View = original;
-    globalThis.matchMedia = matchMedia;
-    agentStatus = null;
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  });
+  setBots([{ ...fixture, agentId: opened.id }]);
+  agentStatus = "running";
+  assert.match(renderSidebar(), /paseo-bot-status-running-ring/);
+  assert.ok(gaze);
+  gaze = undefined;
+  renderSidebar({ reviewScopes: new Map([[opened.id, { draftIds: ["approval"] }]]) });
+  assert.equal(gaze, undefined);
+  mockBrowser(t, { matchMedia: query => ({ matches: query === "(prefers-reduced-motion: reduce)" }) });
+  assert.match(renderSidebar(), /paseo-bot-status-running-ring/);
+  assert.equal(gaze, undefined);
 });
 
 test("a mobile Bot with a review waiting shows the pending light until the last draft is resolved", () => {
-  const key = ["assistants", "list"];
-  try {
-    cache.setQueryData(key, { bots: [{ ...fixture, agentId: opened.id }] });
-    agentStatus = "running";
-    const layout = { compact: true, platform: "ios" };
-    const reviewScopes = new Map([[opened.id, { draftIds: ["draft-one"] }]]);
-    const waiting = renderSidebar({ layout, reviewScopes });
-    assert.match(waiting, /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
-    assert.doesNotMatch(waiting, /paseo-bot-status-running/);
-    assert.match(renderSidebar({ layout, reviewScopes: new Map() }), /paseo-bot-status-running-ring/);
-    agentAttentionReason = "permission";
-    assert.match(renderSidebar({ layout }), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
-  } finally {
-    cache.setQueryData(key, { bots: [fixture] });
-    agentStatus = null;
-    agentAttentionReason = null;
-  }
+  setBots([{ ...fixture, agentId: opened.id }]);
+  agentStatus = "running";
+  const layout = { compact: true, platform: "ios" };
+  const reviewScopes = new Map([[opened.id, { draftIds: ["draft-one"] }]]);
+  const waiting = renderSidebar({ layout, reviewScopes });
+  assert.match(waiting, /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
+  assert.doesNotMatch(waiting, /paseo-bot-status-running/);
+  assert.match(renderSidebar({ layout, reviewScopes: new Map() }), /paseo-bot-status-running-ring/);
+  agentAttentionReason = "permission";
+  assert.match(renderSidebar({ layout }), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
 });
 
 test("a Bot row requests native chat navigation by agent reference", async () => {
   const events = [];
-  const previousRequests = requests.length;
   renderSidebar({ openScreen: (request) => events.push(request) });
   pressHandlers.get("Ally")();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(requests.slice(previousRequests), [{ op: "open", id: fixture.id, hostId: "host" }, { op: "list", knownHostIds: ["host"] }]);
+  await setImmediate();
+  assert.deepEqual(requests, [{ op: "open", id: fixture.id, hostId: "host" }, { op: "list", knownHostIds: ["host"] }]);
   assert.deepEqual(events, [{ screenId: "open-chat", params: { agentId: "agent", serverId: "host" } }]);
 });
+
+function rememberChat(composerClient, id, agent) {
+  const focused = { agent };
+  focusedComposers = [focused];
+  mount(() => renderSidebar({
+    composerClient: { ...composerClient, composers: ({ agentId }) => agentId === id ? [focused] : [] },
+  })).unmount();
+  focusedComposers = [];
+}
+
+async function checkOpen(composerClient, expected, extra = {}) {
+  const events = [];
+  renderSidebar({ composerClient, openScreen: event => events.push(event.params.agentId), ...extra });
+  pressHandlers.get("Ally")();
+  await setImmediate();
+  assert.deepEqual(events, [expected]);
+}
 
 test("opening a Bot prioritizes choices, unread results, running tabs and then tab order", async () => {
   const agent = (id, patch = {}) => ({
@@ -639,43 +636,25 @@ test("opening a Bot prioritizes choices, unread results, running tabs and then t
   async function check(second, third, expected, extra = {}, hidden = [agent("hidden", permission)]) {
     sidebarAgents = [agent(opened.id), agent("second", second), agent("third", third),
       ...hidden, agent("worker", { ...permission, background: true })];
-    const events = [];
-    renderSidebar({ composerClient, openScreen: event => events.push(event.params.agentId), ...extra });
-    pressHandlers.get("Ally")();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(events, [expected]);
+    await checkOpen(composerClient, expected, extra);
   }
-  try {
-    await check({}, running, "third");
-    await check(unread, running, "second");
-    await check(unread, permission, "third");
-    openBotRequest = () => ({ agent: opened, waitingAgentIds: ["third"] });
-    await check(unread, running, "third");
-    openBotRequest = undefined;
-    await check(unread, running, "third", { reviewScopes: new Map([["third", { draftIds: ["pending"] }]]) });
-    await check(running, running, "second");
-    await check({}, {}, "second");
-    await check(running, { ...permission, workspaceId: "other" }, "second");
-    await check({}, { ...permission, background: true }, "second");
-    sidebarAgents = [agent(opened.id), agent("second"), agent("third")];
-    const focused = { agent: { metadata: { "personal-assistants.bot-id": fixture.id } } };
-    focusedComposers = [focused];
-    effects = [];
-    renderSidebar({ composerClient: { ...composerClient, composers: ({ agentId }) => agentId === "third" ? [focused] : [] } });
-    const cleanups = effects.map(effect => effect());
-    effects = undefined;
-    focusedComposers = [];
-    for (const cleanup of cleanups) cleanup?.();
-    await check(permission, {}, "third");
-    await check(permission, { status: "closed" }, "second");
-    tabs.splice(0, tabs.length, { panelId: "paseo/new_tab", params: {} }, { panelId: "paseo/files", params: {} });
-    await check({}, running, "third", {}, []);
-  } finally {
-    effects = undefined;
-    focusedComposers = [];
-    sidebarAgents = [];
-    openBotRequest = undefined;
-  }
+  await check({}, running, "third");
+  await check(unread, running, "second");
+  await check(unread, permission, "third");
+  openBotRequest = () => ({ agent: opened, waitingAgentIds: ["third"] });
+  await check(unread, running, "third");
+  openBotRequest = undefined;
+  await check(unread, running, "third", { reviewScopes: new Map([["third", { draftIds: ["pending"] }]]) });
+  await check(running, running, "second");
+  await check({}, {}, "second");
+  await check(running, { ...permission, workspaceId: "other" }, "second");
+  await check({}, { ...permission, background: true }, "second");
+  sidebarAgents = [agent(opened.id), agent("second"), agent("third")];
+  rememberChat(composerClient, "third", { metadata: { "personal-assistants.bot-id": fixture.id } });
+  await check(permission, {}, "third");
+  await check(permission, { status: "closed" }, "second");
+  tabs.splice(0, tabs.length, { panelId: "paseo/new_tab", params: {} }, { panelId: "paseo/files", params: {} });
+  await check({}, running, "third", {}, []);
 });
 
 test("the sidebar restores the focused Bot tab when a detached conversation and a main chat coexist", async () => {
@@ -688,53 +667,34 @@ test("the sidebar restores the focused Bot tab when a detached conversation and 
   const tabs = [main, detached].map(({ id }) => ({ id: "agent_" + id, panelId: "paseo/agent", params: { agentId: id } }));
   const layout = { tabs, focusedTabId: "agent_story" };
   const composerClient = { workspaceLayout: () => ({ get: () => layout }) };
-  const events = [];
-  async function select(expected) {
-    renderSidebar({ composerClient, openScreen: event => events.push(event.params.agentId) });
-    pressHandlers.get("Ally")();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(events.splice(0), [expected]);
-  }
-  try {
-    sidebarAgents = [main, detached];
-    await select(detached.id);
-    const focused = { agent: detached };
-    focusedComposers = [focused];
-    effects = [];
-    renderSidebar({ composerClient: { ...composerClient, composers: ({ agentId }) => agentId === detached.id ? [focused] : [] } });
-    for (const effect of effects) effect()?.();
-    effects = undefined;
-    focusedComposers = [];
-    layout.focusedTabId = null;
-    await select(detached.id);
-    layout.focusedTabId = "agent_agent";
-    await select(main.id);
-    layout.focusedTabId = "agent_story";
-    sidebarAgents = [main, { ...detached, metadata: { "personal-assistants.delegated-bot-id": fixture.id } }];
-    await select(detached.id);
-    sidebarAgents = [main, { ...detached, metadata: { ...detached.metadata, "personal-assistants.bot-id": "other" } }];
-    await select(main.id);
-    sidebarAgents = [main, { ...detached, labels: { "paseo.parent-agent-id": "source", "paseo.parent-server-id": "other" } }];
-    await select(main.id);
-    sidebarAgents = [main, { ...detached, status: "closed" }];
-    await select(detached.id);
-    sidebarAgents = [{ ...main, status: "closed" }, detached];
-    await select(detached.id);
-    sidebarAgents = [main, { ...detached, background: true }];
-    await select(main.id);
-    sidebarAgents = [main, { ...detached, metadata: { ...detached.metadata, "personal-assistants.delegated-bot-id": "other" } }];
-    await select(main.id);
-    sidebarAgents = [main];
-    await select(main.id);
-  } finally {
-    effects = undefined;
-    focusedComposers = [];
-    sidebarAgents = [];
-  }
+  const select = expected => checkOpen(composerClient, expected);
+  sidebarAgents = [main, detached];
+  await select(detached.id);
+  rememberChat(composerClient, detached.id, detached);
+  layout.focusedTabId = null;
+  await select(detached.id);
+  layout.focusedTabId = "agent_agent";
+  await select(main.id);
+  layout.focusedTabId = "agent_story";
+  sidebarAgents = [main, { ...detached, metadata: { "personal-assistants.delegated-bot-id": fixture.id } }];
+  await select(detached.id);
+  sidebarAgents = [main, { ...detached, metadata: { ...detached.metadata, "personal-assistants.bot-id": "other" } }];
+  await select(main.id);
+  sidebarAgents = [main, { ...detached, labels: { "paseo.parent-agent-id": "source", "paseo.parent-server-id": "other" } }];
+  await select(main.id);
+  sidebarAgents = [main, { ...detached, status: "closed" }];
+  await select(detached.id);
+  sidebarAgents = [{ ...main, status: "closed" }, detached];
+  await select(detached.id);
+  sidebarAgents = [main, { ...detached, background: true }];
+  await select(main.id);
+  sidebarAgents = [main, { ...detached, metadata: { ...detached.metadata, "personal-assistants.delegated-bot-id": "other" } }];
+  await select(main.id);
+  sidebarAgents = [main];
+  await select(main.id);
 });
 
-test("sidebar focus follows a workspace route commit after the destination chat is already focused", () => {
-  const { readFocusedAgentKey, subscribeToAgentFocus } = loadModule(resolve(import.meta.dirname, "../client/bot-shortcuts"));
+test("sidebar focus follows a workspace route commit after the destination chat is already focused", t => {
   const location = { pathname: "/h/host/workspace/source" };
   const navigation = new EventTarget();
   const document = new EventTarget();
@@ -751,13 +711,7 @@ test("sidebar focus follows a workspace route commit after the destination chat 
   for (const workspace of workspaces.values()) workspace.contains = (element) => element === workspace;
   document.querySelector = (selector) => workspaces.get(selector);
   document.activeElement = { closest: () => source };
-  const globals = { location, document };
-  const previous = Object.fromEntries(Object.keys(globals).map((name) => [
-    name, Object.getOwnPropertyDescriptor(globalThis, name),
-  ]));
-  for (const [name, value] of Object.entries(globals)) {
-    Object.defineProperty(globalThis, name, { configurable: true, value });
-  }
+  mockBrowser(t, { location, document });
   const focusedKeys = [];
   const unsubscribe = subscribeToAgentFocus(() => focusedKeys.push(readFocusedAgentKey()));
   try {
@@ -786,17 +740,11 @@ test("sidebar focus follows a workspace route commit after the destination chat 
     assert.equal(focusedKeys.at(-1), undefined);
   } finally {
     unsubscribe();
-    for (const name of Object.keys(globals)) {
-      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
-      else delete globalThis[name];
-    }
   }
 });
 
 test("a failed shortcut leaves the focused Bot selected and supersedes an earlier pending open", async () => {
-  await loadModule(resolve(import.meta.dirname, "../client/data")).sidebarOrder.load();
-  const key = ["assistants", "list"];
-  const previous = cache.getQueryData(key);
+  await sidebarOrder.load();
   const bots = [
     { ...fixture, agentId: "current-agent" },
     { ...fixture, id: "slow", name: "Slow Bot" },
@@ -805,31 +753,23 @@ test("a failed shortcut leaves the focused Bot selected and supersedes an earlie
   const navigation = [];
   const props = { shortcutsEnabled: true, openScreen: (request) => navigation.push(request) };
   let finishOpen;
-  try {
-    cache.setQueryData(key, { bots });
-    focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
-    openBotRequest = ({ id }) => id === "slow"
-      ? new Promise((resolve) => { finishOpen = resolve; })
-      : Promise.reject(new Error("Connection closed"));
-    renderSidebar(props);
-    shortcutHandlers.get("bot.position.2")();
-    shortcutHandlers.get("bot.position.3")();
-    finishOpen({ agent: opened });
-    await new Promise((resolve) => setImmediate(resolve));
+  setBots(bots);
+  focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
+  openBotRequest = ({ id }) => id === "slow"
+    ? new Promise((resolve) => { finishOpen = resolve; })
+    : Promise.reject(new Error("Connection closed"));
+  renderSidebar(props);
+  shortcutHandlers.get("bot.position.2")();
+  shortcutHandlers.get("bot.position.3")();
+  finishOpen({ agent: opened });
+  await setImmediate();
 
-    assert.deepEqual(navigation, []);
-    assert.match(renderSidebar(props), /aria-label="Ally" aria-selected="true"/);
-  } finally {
-    openBotRequest = undefined;
-    focusedComposers = [];
-    shortcutHandlers.clear();
-    cache.setQueryData(key, previous);
-  }
+  assert.deepEqual(navigation, []);
+  assert.match(renderSidebar(props), /aria-label="Ally" aria-selected="true"/);
 });
 
 test("Bot shortcuts use sidebar positions, the focused host, and the row's open path", async () => {
-  await loadModule(resolve(import.meta.dirname, "../client/data")).sidebarOrder.load();
-  const key = ["assistants", "list"];
+  await sidebarOrder.load();
   const remote = { ...fixture, name: "Remote Ally", hostId: "remote" };
   const disconnected = { ...fixture, id: "disconnected", name: "Disconnected", hostId: "disconnected" };
   const cached = { ...fixture, id: "cached", name: "Cached", offline: true };
@@ -837,186 +777,135 @@ test("Bot shortcuts use sidebar positions, the focused host, and the row's open 
   hostSummaries.push({ serverId: "remote", label: "Remote", status: "online" },
     { serverId: "disconnected", label: "Disconnected", status: "offline" });
   async function press(action) {
-    shortcutHandlers.clear();
     renderSidebar({ shortcutsEnabled: true, openScreen: (input) => calls.push(input) });
     const before = requests.length;
     const handler = shortcutHandlers.get(action);
     assert.ok(handler, action);
     handler({ action });
-    await new Promise((resolve) => setImmediate(resolve));
+    await setImmediate();
     return requests.slice(before).filter(({ op }) => op === "open").map(({ hostId, id }) => [hostId, id]);
   }
-  try {
-    cache.setQueryData(key, { bots: [fixture, disconnected, cached, remote].map((bot) => ({ ...bot, agentId: opened.id })) });
-    assert.deepEqual(await press("bot.previous"), [["remote", "primary"]]);
-    assert.deepEqual(await press("bot.next"), [["host", "primary"]]);
-    focusedComposers = [{ agent: { metadata: {
-      "personal-assistants.bot-id": fixture.id, "personal-assistants.bot-host-id": "host",
-    } } }];
-    assert.deepEqual(await press("bot.next"), [["remote", "primary"]]);
-    focusedComposers[0].agent.metadata["personal-assistants.bot-host-id"] = "remote";
-    assert.deepEqual(await press("bot.next"), [["host", "primary"]]);
-    assert.deepEqual(await press("bot.previous"), [["host", "primary"]]);
-    assert.deepEqual(await press("bot.position.2"), []);
-    assert.deepEqual(await press("bot.position.3"), []);
-    assert.deepEqual(await press("bot.position.9"), []);
-    assert.deepEqual(await press("bot.position.4"), [["remote", "primary"]]);
-    assert.equal(calls.length, 6);
-    assert.deepEqual(calls.at(-1), { screenId: "open-chat", params: { agentId: "agent", serverId: "remote" } });
-    cache.setQueryData(key, { bots: [{ ...remote, agentId: opened.id }] });
-    shortcutHandlers.clear();
-    renderSidebar({ shortcutsEnabled: true });
-    assert.equal(shortcutHandlers.has("bot.next"), false);
-    assert.equal(shortcutHandlers.has("bot.previous"), false);
-    assert.equal(shortcutHandlers.has("bot.position.1"), true);
-    shortcutHandlers.clear();
-    sidebarSettings = { value: { title: "Settings" } };
-    renderSidebar({ shortcutsEnabled: true });
-    assert.equal(shortcutHandlers.size, 0);
-    sidebarSettings = undefined;
-    cache.setQueryData(key, { bots: [cached, disconnected] });
-    renderSidebar({ shortcutsEnabled: true });
-    assert.equal(shortcutHandlers.size, 0);
-  } finally {
-    sidebarSettings = undefined;
-    focusedComposers = [];
-    hostSummaries.splice(-2);
-    shortcutHandlers.clear();
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([fixture, disconnected, cached, remote].map((bot) => ({ ...bot, agentId: opened.id })));
+  assert.deepEqual(await press("bot.previous"), [["remote", "primary"]]);
+  assert.deepEqual(await press("bot.next"), [["host", "primary"]]);
+  focusedComposers = [{ agent: { metadata: {
+    "personal-assistants.bot-id": fixture.id, "personal-assistants.bot-host-id": "host",
+  } } }];
+  assert.deepEqual(await press("bot.next"), [["remote", "primary"]]);
+  focusedComposers[0].agent.metadata["personal-assistants.bot-host-id"] = "remote";
+  assert.deepEqual(await press("bot.next"), [["host", "primary"]]);
+  assert.deepEqual(await press("bot.previous"), [["host", "primary"]]);
+  assert.deepEqual(await press("bot.position.2"), []);
+  assert.deepEqual(await press("bot.position.3"), []);
+  assert.deepEqual(await press("bot.position.9"), []);
+  assert.deepEqual(await press("bot.position.4"), [["remote", "primary"]]);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(calls.at(-1), { screenId: "open-chat", params: { agentId: "agent", serverId: "remote" } });
+  setBots([{ ...remote, agentId: opened.id }]);
+  renderSidebar({ shortcutsEnabled: true });
+  assert.equal(shortcutHandlers.has("bot.next"), false);
+  assert.equal(shortcutHandlers.has("bot.previous"), false);
+  assert.equal(shortcutHandlers.has("bot.position.1"), true);
+  sidebarSettings = { value: { title: "Settings" } };
+  renderSidebar({ shortcutsEnabled: true });
+  assert.equal(shortcutHandlers.size, 0);
+  sidebarSettings = undefined;
+  setBots([cached, disconnected]);
+  renderSidebar({ shortcutsEnabled: true });
+  assert.equal(shortcutHandlers.size, 0);
 });
 
-
 test("a weekly task shows its selected days and saves its timezone without converting a legacy task", async () => {
-  const { Collection } = loadModule(resolve(import.meta.dirname, "../client/collection"));
   const task = { id: "weekly", prompt: "List items", cron: "0 9 * * 1,5", timezone: "Asia/Shanghai", status: "active" };
   const changes = [];
   sidebarSettings = { value: task };
-  try {
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client: cache }, createElement(Collection, {
-      theme, id: fixture.id, tab: "tasks", locale: "en-US", details: {},
-      data: { t: translator, change: async (input) => { changes.push(input.change); return {}; }, setError() {} },
-    })));
-    assert.match(markup, /scheduleContentGroup.*scheduleTimingGroup.*repeatWeekly.*aria-label="time".*weekday/);
-    assert.deepEqual([...markup.matchAll(/aria-checked="true"><span>([^<]+)/g)].map((match) => match[1]), ["Mon", "Fri"]);
-    assert.match(markup, /reviewTimezone.*Asia\/Shanghai.*eventExecutionGroup.*scheduleIndependent.*aria-label="save"/);
-    pressHandlers.get("save")();
-    await Promise.resolve();
-    assert.equal(sidebarSettings.value, null);
-    assert.deepEqual(changes, [{ action: "save", id: task.id, prompt: task.prompt, name: undefined,
-      cron: task.cron, timezone: task.timezone, agent: undefined }]);
-  } finally {
-    sidebarSettings = undefined;
-  }
+  const markup = renderWith(cache, Collection, {
+    theme, id: fixture.id, tab: "tasks", locale: "en-US", details: {},
+    data: { t: translator, change: async (input) => { changes.push(input.change); return {}; }, setError() {} },
+  });
+  assert.match(markup, /scheduleContentGroup.*scheduleTimingGroup.*repeatWeekly.*aria-label="time".*weekday/);
+  assert.deepEqual([...markup.matchAll(/aria-checked="true"><span>([^<]+)/g)].map((match) => match[1]), ["Mon", "Fri"]);
+  assert.match(markup, /reviewTimezone.*Asia\/Shanghai.*eventExecutionGroup.*scheduleIndependent.*aria-label="save"/);
+  pressHandlers.get("save")();
+  await Promise.resolve();
+  assert.equal(sidebarSettings.value, null);
+  assert.deepEqual(changes, [{ action: "save", id: task.id, prompt: task.prompt, name: undefined,
+    cron: task.cron, timezone: task.timezone, agent: undefined }]);
 });
 
-test("wide desktop reveals settings on interaction and compact or touch clients keep settings visible", () => {
+test("wide desktop reveals settings on interaction and compact or touch clients keep settings visible", t => {
   const settings = "Ally · settings";
   renderSidebar();
   assert.equal(pressStyles.get(settings).opacity, 0);
   assert.equal(typeof pressHandlers.get("teamAdd"), "function");
-  try {
-    focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
-    renderSidebar();
-    assert.equal(pressStyles.get(settings).opacity, 0);
-  } finally {
-    focusedComposers = [];
-  }
-  renderSidebar({ layout: { compact: true, platform: "web" } });
-  assert.equal(pressStyles.get(settings).opacity, 1);
-  for (const platform of ["ios", "android"]) {
+  focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
+  renderSidebar();
+  assert.equal(pressStyles.get(settings).opacity, 0);
+  focusedComposers = [];
+  for (const platform of ["web", "ios", "android"]) {
     renderSidebar({ layout: { compact: true, platform } });
     assert.equal(pressStyles.get(settings).opacity, 1);
   }
-  const previousMatchMedia = globalThis.matchMedia;
-  try {
-    globalThis.matchMedia = (query) => ({ matches: query === "(hover: none) and (pointer: coarse)" });
-    renderSidebar();
-    assert.equal(pressStyles.get(settings).opacity, 1);
-  } finally {
-    if (previousMatchMedia) globalThis.matchMedia = previousMatchMedia;
-    else delete globalThis.matchMedia;
-  }
+  mockBrowser(t, { matchMedia: query => ({ matches: query === "(hover: none) and (pointer: coarse)" }) });
+  renderSidebar();
+  assert.equal(pressStyles.get(settings).opacity, 1);
 });
 
 test("the grid renders every Bot without expansion controls", () => {
-  const key = ["assistants", "list"];
   const extra = Array.from({ length: 11 }, (_, index) => ({
     ...fixture, id: "bot-" + index, name: "Bot " + (index + 2),
   }));
-  try {
-    cache.setQueryData(key, { bots: [fixture, ...extra] });
-    const markup = renderSidebar();
-    assert.match(markup, /aria-label="Ally"/);
-    for (const bot of extra) assert.ok(markup.includes(`aria-label="${bot.name}"`), bot.name);
-    assert.doesNotMatch(markup, /aria-label="(?:expandBots|collapseBots)"/);
-  } finally {
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([fixture, ...extra]);
+  const markup = renderSidebar();
+  assert.match(markup, /aria-label="Ally"/);
+  for (const bot of extra) assert.ok(markup.includes(`aria-label="${bot.name}"`), bot.name);
+  assert.doesNotMatch(markup, /aria-label="(?:expandBots|collapseBots)"/);
 });
 
 test("archived Bots leave the grid and shortcuts and wait behind the header icon", async () => {
-  await loadModule(resolve(import.meta.dirname, "../client/data")).sidebarOrder.load();
-  const key = ["assistants", "list"];
+  await sidebarOrder.load();
   const archived = { ...fixture, id: "event", name: "Event", archivedAt: "2026-12-14T00:00:00.000Z" };
   const next = { ...fixture, id: "next", name: "Next" };
-  const calls = [];
-  try {
-    cache.setQueryData(key, { bots: [fixture, archived, next] });
-    shortcutHandlers.clear();
-    const markup = renderSidebar({ shortcutsEnabled: true, openScreen: (input) => calls.push(input) });
-    assert.match(markup, /aria-label="archivedBots \(1\)"/);
-    assert.ok(markup.indexOf("archivedBots (1)") < markup.indexOf('aria-label="teamAdd"'));
-    assert.doesNotMatch(markup, /aria-label="Event/);
-    assert.doesNotMatch(markup, /data-testid="paseo-bots-archived-unread"/);
-    const before = requests.length;
-    shortcutHandlers.get("bot.position.2")({ action: "bot.position.2" });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(requests.slice(before).filter(({ op }) => op === "open").map(({ id }) => id), ["next"]);
+  setBots([fixture, archived, next]);
+  const markup = renderSidebar({ shortcutsEnabled: true });
+  assert.match(markup, /aria-label="archivedBots \(1\)"/);
+  assert.ok(markup.indexOf("archivedBots (1)") < markup.indexOf('aria-label="teamAdd"'));
+  assert.doesNotMatch(markup, /aria-label="Event/);
+  assert.doesNotMatch(markup, /data-testid="paseo-bots-archived-unread"/);
+  shortcutHandlers.get("bot.position.2")({ action: "bot.position.2" });
+  await setImmediate();
+  assert.deepEqual(requests.filter(({ op }) => op === "open").map(({ id }) => id), ["next"]);
 
-    cache.setQueryData(key, { bots: [fixture, { ...archived, unread: { id: "result", failed: false } }] });
-    assert.match(renderSidebar(), /data-testid="paseo-bots-archived-unread"/);
-    cache.setQueryData(key, { bots: [fixture] });
-    assert.doesNotMatch(renderSidebar(), /archivedBots/);
-  } finally {
-    shortcutHandlers.clear();
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([fixture, { ...archived, unread: { id: "result", failed: false } }]);
+  assert.match(renderSidebar(), /data-testid="paseo-bots-archived-unread"/);
+  setBots([fixture]);
+  assert.doesNotMatch(renderSidebar(), /archivedBots/);
 });
 
-test("a client that first sees a Bot archived still keeps its slot for restoring", async () => {
-  const { sidebarOrder } = loadModule(resolve(import.meta.dirname, "../client/data"));
+test("a client that first sees a Bot archived still keeps its slot for restoring", async t => {
   await sidebarOrder.load();
-  const key = ["assistants", "list"];
-  const { remember } = sidebarOrder;
   const saved = [];
-  sidebarOrder.remember = async (keys) => { saved.push(keys.map((value) => JSON.parse(value)[1])); };
-  effects = [];
-  try {
-    cache.setQueryData(key, { bots: [{ ...fixture, id: "event", archivedAt: "2026-12-14T00:00:00.000Z" }, { ...fixture, id: "next" }] });
-    renderSidebar();
-    for (const effect of effects) if (String(effect).includes("remember")) effect();
-    assert.deepEqual(saved, [["event", "next"]]);
-  } finally {
-    effects = undefined;
-    sidebarOrder.remember = remember;
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  t.mock.method(sidebarOrder, "remember", async keys => { saved.push(keys.map(value => JSON.parse(value)[1])); });
+  setBots([{ ...fixture, id: "event", archivedAt: "2026-12-14T00:00:00.000Z" }, { ...fixture, id: "next" }]);
+  mount(renderSidebar).unmount();
+  assert.deepEqual(saved, [["event", "next"]]);
 });
+
+function assistantChange(client, live) {
+  let change;
+  renderWith(client, function Probe() {
+    ({ change } = useAssistantData(live));
+    return null;
+  });
+  return change;
+}
 
 test("archiving and restoring update the list before the refresh finishes", async () => {
-  const { useAssistantData } = loadModule(resolve(import.meta.dirname, "../client/data"));
-  const key = ["assistants", "list"];
   const client = new QueryClient();
-  client.setQueryData(key, { bots: [fixture, { ...fixture, hostId: "remote" }] });
+  client.setQueryData(listKey, { bots: [fixture, { ...fixture, hostId: "remote" }] });
   client.invalidateQueries = () => new Promise(() => {});
-  let change;
-  function Probe() {
-    ({ change } = useAssistantData());
-    return null;
-  }
-  renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
-  const archivedHosts = () => client.getQueryData(key).bots.filter(({ archivedAt }) => archivedAt).map(({ hostId }) => hostId);
+  const change = assistantChange(client);
+  const archivedHosts = () => client.getQueryData(listKey).bots.filter(({ archivedAt }) => archivedAt).map(({ hostId }) => hostId);
   await change({ op: "archive", id: fixture.id, hostId: "host" });
   assert.deepEqual(archivedHosts(), ["host"]);
   await change({ op: "restore", id: fixture.id, hostId: "host" });
@@ -1024,27 +913,24 @@ test("archiving and restoring update the list before the refresh finishes", asyn
 });
 
 test("a focused remote assistant selects only its own row when host-local IDs match", () => {
-  const key = ["assistants", "list"];
-  cache.setQueryData(key, { bots: [fixture, { ...fixture, hostId: "remote", name: "Remote Ally" }] });
-  try {
-    focusedComposers = [{ agent: { metadata: {
-      "personal-assistants.bot-id": "primary", "personal-assistants.bot-host-id": "remote",
-    } } }];
-    const markup = renderSidebar();
-    assert.match(markup, /aria-label="Remote Ally" aria-selected="true"/);
-    assert.match(markup, /aria-label="Ally" aria-selected="false"/);
-  } finally {
-    focusedComposers = [];
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([fixture, { ...fixture, hostId: "remote", name: "Remote Ally" }]);
+  focusedComposers = [{ agent: { metadata: {
+    "personal-assistants.bot-id": "primary", "personal-assistants.bot-host-id": "remote",
+  } } }];
+  const markup = renderSidebar();
+  assert.match(markup, /aria-label="Remote Ally" aria-selected="true"/);
+  assert.match(markup, /aria-label="Ally" aria-selected="false"/);
 });
 
+function renderSettings(client, props = {}) {
+  return renderWith(client, AssistantSettings, {
+    theme, id: fixture.id, hostId: "host", currentHostId: "host", currentHostLabel: "Host",
+    hosts: hostSummaries, live: false, onClose() {}, ...props,
+  });
+}
+
 test("settings expose eight avatar presets and highlight the selected one", () => {
-  const { AssistantSettings } = loadModule(resolve(import.meta.dirname, "../client/settings"));
-  const { profile } = loadModule(resolve(import.meta.dirname, "../shared/bots"));
-  const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
-    createElement(AssistantSettings, { theme, onClose() {}, hosts: hostSummaries, currentHostId: "host", currentHostLabel: "Host" }),
-  ));
+  const markup = renderSettings(cache, { id: undefined, hostId: undefined });
   for (const portrait of ["bean", "square", "cushion", "bun", "diamond", "arch", "riverStone", "pudding"]) {
     assert.ok(markup.includes(`aria-label="${portrait}"`), portrait);
     assert.equal(profile.parse({ name: "Ally", portrait }).portrait, portrait);
@@ -1057,13 +943,9 @@ test("settings expose eight avatar presets and highlight the selected one", () =
 });
 
 test("settings distinguish an offline host from a missing Bot and offer retry", async () => {
-  const { AssistantSettings } = loadModule(resolve(import.meta.dirname, "../client/settings"));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } });
   const queryKey = ["assistants", fixture.id, "details", "remote"];
-  const render = (status) => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AssistantSettings, {
-    theme, id: fixture.id, hostId: "remote", currentHostId: "host", currentHostLabel: "Host",
-    hosts: [{ serverId: "remote", label: "Remote", status }], live: false, onClose() {},
-  })));
+  const render = status => renderSettings(client, { hostId: "remote", hosts: [{ serverId: "remote", label: "Remote", status }] });
   await assert.rejects(client.fetchQuery({ queryKey, queryFn: async () => { throw new Error("connection closed"); } }));
   assert.match(render("offline"), /hostUnavailable.*aria-label="retry"/);
   await assert.rejects(client.fetchQuery({ queryKey, queryFn: async () => { throw new Error("ASSISTANT_NOT_FOUND"); } }));
@@ -1071,15 +953,13 @@ test("settings distinguish an offline host from a missing Bot and offer retry", 
 });
 
 test("General shows the host scope before approvals, keeps memory separate and counts legacy context", () => {
-  const { BotPluginSettings } = loadModule(resolve(import.meta.dirname, "../client/approval-settings"));
   const sdk = stubs["@getpaseo/plugin/client"];
   let memoryExtractorModel;
   sdk.useSettings = ({ id }) => ({ status: "ready", values: id === "approvals"
     ? { approveSkillChanges: false, approveTaskChanges: true, approveMcpChanges: true, autoExtractMemories: false, memoryExtractorModel }
     : { instructions: "Notes" } });
   try {
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
-      createElement(BotPluginSettings, { theme, layout: layouts, host: { id: "host" } })));
+    const markup = renderWith(cache, BotPluginSettings, { theme, layout: layouts, host: { id: "host" } });
     assert.match(markup, /5 \/ 4000/);
     assert.match(markup, /memoryExtractorModel.*hostDefault/);
     memoryExtractorModel = { profileId: "work" };
@@ -1087,8 +967,7 @@ test("General shows the host scope before approvals, keeps memory separate and c
     profiles.setQueryData(["bot-agent-providers", "host", undefined], {
       availableProviders: ["future"], profiles: [{ id: "work", name: "Work", provider: "future", model: "org/model" }],
     });
-    const withProfiles = renderToStaticMarkup(createElement(QueryClientProvider, { client: profiles },
-      createElement(BotPluginSettings, { theme, layout: layouts, host: { id: "host" } })));
+    const withProfiles = renderWith(profiles, BotPluginSettings, { theme, layout: layouts, host: { id: "host" } });
     assert.match(withProfiles, /memoryExtractorModel.*Work/);
     assert.match(markup, /approvalScope.*approveTaskChanges.*approveMcpChanges.*aria-label="memory".*autoExtractMemories" aria-checked="false"/);
     assert.doesNotMatch(markup, /approveSkillChanges|reviewConfirmed/);
@@ -1098,7 +977,6 @@ test("General shows the host scope before approvals, keeps memory separate and c
 });
 
 test("queued model changes survive settings reload without overwriting concurrent edits", () => {
-  const { queuedSettingsPatch } = loadModule(resolve(import.meta.dirname, "../client/approval-settings"));
   const pending = { memoryExtractorModel: { provider: "future", model: "large" } };
   const changes = { memoryExtractorModel: { profileId: "work" } };
   const latest = { memoryExtractorModel: { model: "large", provider: "future" } };
@@ -1107,7 +985,6 @@ test("queued model changes survive settings reload without overwriting concurren
 });
 
 test("profile saves complete while their queries are still refreshing", async () => {
-  const { useAssistantData } = loadModule(resolve(import.meta.dirname, "../client/data"));
   for (const input of [
     { op: "create", profile: { name: "New Bot" } },
     { op: "update", id: fixture.id, profile: { name: "Updated Bot" } },
@@ -1119,16 +996,11 @@ test("profile saves complete while their queries are still refreshing", async ()
       started.resolve();
       return refresh.promise;
     };
-    let change;
-    function Probe() {
-      ({ change } = useAssistantData());
-      return null;
-    }
-    renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
+    const change = assistantChange(client);
     const saved = change(input);
     try {
       await started.promise;
-      const result = await Promise.race([saved, new Promise((resolve) => setImmediate(resolve, "refresh still pending"))]);
+      const result = await Promise.race([saved, setImmediate("refresh still pending")]);
       assert.deepEqual(result, { bots: [fixture] }, input.op);
     } finally {
       refresh.resolve();
@@ -1138,17 +1010,10 @@ test("profile saves complete while their queries are still refreshing", async ()
 });
 
 test("the sidebar previews a pending Bot edit and keeps only confirmed changes", async () => {
-  const { useAssistantData } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const client = new QueryClient();
-  const key = ["assistants", "list"];
   const peer = { ...fixture, hostId: "remote", name: "Remote Ally" };
-  client.setQueryData(key, { bots: [fixture, peer] });
-  let change;
-  function Probe() {
-    ({ change } = useAssistantData(true));
-    return null;
-  }
-  renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
+  client.setQueryData(listKey, { bots: [fixture, peer] });
+  const change = assistantChange(client, true);
   for (const result of [{ error: "ASSISTANT_BUSY" }, { bot: { ...fixture, name: "Saved Bot" } }]) {
     const request = Promise.withResolvers();
     const started = Promise.withResolvers();
@@ -1159,11 +1024,11 @@ test("the sidebar previews a pending Bot edit and keeps only confirmed changes",
     const saved = change({ op: "update", id: fixture.id, hostId: fixture.hostId, profile: { name: "Draft Bot" } });
     try {
       await started.promise;
-      client.setQueryData(key, { bots: [fixture, peer] });
+      client.setQueryData(listKey, { bots: [fixture, peer] });
       const pending = renderSidebar({}, client);
       assert.match(pending, /aria-label="Draft Bot"/);
       assert.match(pending, /aria-label="Remote Ally"/);
-      assert.equal(client.getQueryData(key).bots[0].name, "Ally");
+      assert.equal(client.getQueryData(listKey).bots[0].name, "Ally");
       request.resolve(result);
       await saved;
       const settled = renderSidebar({}, client);
@@ -1177,38 +1042,30 @@ test("the sidebar previews a pending Bot edit and keeps only confirmed changes",
   }
 });
 
-
 test("the sidebar selects the bot whose native chat is focused", () => {
-  const key = ["assistants", "list"];
   const second = { ...fixture, id: "second", name: "Launch Desk", agentId: "launch-agent" };
-  cache.setQueryData(key, { bots: [{ ...fixture, agentId: "main-agent" }, second] });
-  try {
-    focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
-    assert.match(renderSidebar(), /aria-label="Ally" aria-selected="true"/);
+  setBots([{ ...fixture, agentId: "main-agent" }, second]);
+  focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": fixture.id } } }];
+  assert.match(renderSidebar(), /aria-label="Ally" aria-selected="true"/);
 
-    focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": second.id } } }];
-    const otherBot = renderSidebar();
-    assert.match(otherBot, /aria-label="Launch Desk" aria-selected="true"/);
-    assert.match(otherBot, /aria-label="Ally" aria-selected="false"/);
+  focusedComposers = [{ agent: { metadata: { "personal-assistants.bot-id": second.id } } }];
+  const otherBot = renderSidebar();
+  assert.match(otherBot, /aria-label="Launch Desk" aria-selected="true"/);
+  assert.match(otherBot, /aria-label="Ally" aria-selected="false"/);
 
-    focusedComposers = [{ agent: { metadata: {} } }];
-    assert.doesNotMatch(renderSidebar(), /aria-selected="true"/);
+  focusedComposers = [{ agent: { metadata: {} } }];
+  assert.doesNotMatch(renderSidebar(), /aria-selected="true"/);
 
-    const tabWaiting = { ...fixture, agentId: "main-agent", waiting: true };
-    cache.setQueryData(key, { bots: [tabWaiting, second] });
-    assert.match(renderSidebar(), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
+  const tabWaiting = { ...fixture, agentId: "main-agent", waiting: true };
+  setBots([tabWaiting, second]);
+  assert.match(renderSidebar(), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
 
-    cache.setQueryData(key, { bots: [{ ...fixture, agentId: "main-agent" }, second] });
-    const tabReviewScopes = new Map([["new-tab-agent", { botId: fixture.id, draftIds: ["draft-tab"] }]]);
-    assert.match(renderSidebar({ reviewScopes: tabReviewScopes }), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
-  } finally {
-    focusedComposers = [];
-    cache.setQueryData(key, { bots: [fixture] });
-  }
+  setBots([{ ...fixture, agentId: "main-agent" }, second]);
+  const tabReviewScopes = new Map([["new-tab-agent", { botId: fixture.id, draftIds: ["draft-tab"] }]]);
+  assert.match(renderSidebar({ reviewScopes: tabReviewScopes }), /aria-label="botPendingReview"[^>]*data-testid="paseo-bot-status-pending"/);
 });
 
 test("a Bot archived on another host leaves the grid without waiting for the polling interval", async () => {
-  const { connectAssistantHost, useAssistantChanges } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const listeners = new Set();
   let bot = { ...fixture, hostId: "peer", name: "Atlas" };
   hostSummaries.push({ serverId: "peer", label: "Peer", status: "online" });
@@ -1220,22 +1077,18 @@ test("a Bot archived on another host leaves the grid without waiting for the pol
       return Object.assign(() => listeners.delete(notify), { ready: Promise.resolve() });
     },
   });
-  await new Promise(resolve => setImmediate(resolve));
-  const key = ["assistants", "list"];
+  await setImmediate();
   const client = new QueryClient();
-  const observer = new query.QueryObserver(client, { queryKey: key, queryFn: async () => ({ bots: [fixture, bot] }) });
+  const observer = new query.QueryObserver(client, { queryKey: listKey, queryFn: async () => ({ bots: [fixture, bot] }) });
   const stop = observer.subscribe(() => {});
-  const cleanup = [];
+  let mounted;
   function Probe() {
     useAssistantChanges("host", ["host", "peer"]);
     return null;
   }
   try {
     await observer.refetch();
-    effects = [];
-    renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Probe)));
-    for (const effect of effects) cleanup.push(effect());
-    effects = undefined;
+    mounted = mount(() => renderWith(client, Probe));
     assert.match(renderSidebar({}, client), /Atlas/);
     const tasks = ["assistants", fixture.id, "tasks", "peer"];
     client.setQueryData(tasks, []);
@@ -1243,40 +1096,31 @@ test("a Bot archived on another host leaves the grid without waiting for the pol
     assert.equal(client.getQueryState(tasks).isInvalidated, true);
     bot = { ...bot, archivedAt: "2026-12-14T00:00:00.000Z" };
     for (const notify of listeners) notify({ changed: true, target: "list" });
-    await new Promise(resolve => setImmediate(resolve));
+    await setImmediate();
     const updated = renderSidebar({}, client);
     assert.doesNotMatch(updated, /Atlas/);
     assert.match(updated, /Ally/);
     assert.match(updated, /archivedBots \(1\)/);
   } finally {
-    effects = undefined;
-    for (const dispose of cleanup) dispose?.();
+    mounted?.unmount();
     stop();
     peer.disconnect();
-    hostSummaries.pop();
     client.clear();
   }
 });
 
 test("a task event refreshes only the tasks of the changed bot", () => {
-  const list = ["assistants", "list"];
   const tasks = ["assistants", fixture.id, "tasks"];
   const otherTasks = ["assistants", "other", "tasks"];
   const details = ["assistants", fixture.id, "details"];
   for (const key of [tasks, otherTasks, details]) cache.setQueryData(key, {});
-  try {
-    renderSidebar();
-    onAssistantChange({ changed: true, target: { id: fixture.id, area: "tasks" } });
-    assert.equal(cache.getQueryState(tasks).isInvalidated, true);
-    for (const key of [list, otherTasks, details]) assert.equal(cache.getQueryState(key).isInvalidated, false);
-  } finally {
-    for (const key of [tasks, otherTasks, details]) cache.removeQueries({ queryKey: key });
-    cache.setQueryData(list, { bots: [fixture] });
-  }
+  renderSidebar();
+  onAssistantChange({ changed: true, target: { id: fixture.id, area: "tasks" } });
+  assert.equal(cache.getQueryState(tasks).isInvalidated, true);
+  for (const key of [listKey, otherTasks, details]) assert.equal(cache.getQueryState(key).isInvalidated, false);
 });
 
 test("combines host snapshots consistently when the contribution switches hosts", async () => {
-  const { fetchAssistantList } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const home = { ...fixture, name: "Home Ally", hostId: "home" };
   const office = { bots: [fixture, home], reachableHostIds: ["host", "home"], registeredHostIds: ["host", "home"] };
   const homeOnly = { bots: [home], reachableHostIds: ["home"], registeredHostIds: ["home"] };
@@ -1298,7 +1142,6 @@ test("combines host snapshots consistently when the contribution switches hosts"
 });
 
 test("an online host without Paseo Bots is not reported as failed by the client", async () => {
-  const { fetchAssistantList } = loadModule(resolve(import.meta.dirname, "../client/data"));
   const hosts = [...hostSummaries, { serverId: "no-bots", label: "No Bots", status: "online" }];
   const calls = new Map([["host", async () => ({
     bots: [fixture], registeredHostIds: ["host", "no-bots"], reachableHostIds: ["host"], failedHosts: [],
@@ -1310,15 +1153,14 @@ test("an online host without Paseo Bots is not reported as failed by the client"
 });
 
 test("mailbox list shows connection faults and resumes the sync summary once ready", () => {
-  const { MailManagement } = loadModule(resolve(import.meta.dirname, "../client/mail-settings"));
   const client = new QueryClient();
   const box = { id: "work", alias: "Work", address: "work@example.invalid",
     provider: "custom", status: "reconnecting", send: false, folders: [], activity: "idle", syncedAt: 1770000000000 };
   function render(status, alias = box.alias) {
     client.setQueryData(["assistants", "", "mail-settings", "host"], { connections: [{ ...box, status, alias }] });
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MailManagement, {
+    return renderWith(client, MailManagement, {
       theme, id: "", hostId: "host", data: { t: translator, call: async () => ({}), label: () => "error" },
-    })));
+    });
   }
   for (const status of ["reconnecting", "reauthorize"]) {
     const markup = render(status);
@@ -1332,7 +1174,6 @@ test("mailbox list shows connection faults and resumes the sync summary once rea
 });
 
 test("mail review renders an editable suggestion and hides confirmation on an invalidated draft", () => {
-  const { MailCard } = loadModule(resolve(import.meta.dirname, "../client/mail-card"));
   const client = new QueryClient();
   function render(status) {
     client.setQueryData(["mail-card", "primary", "host", "agent", "draft"], {
@@ -1342,9 +1183,9 @@ test("mail review renders an editable suggestion and hides confirmation on an in
         errorCode: status === "invalidated" ? "MAIL_DEFAULT_CHANGED" : undefined },
       senders: [{ id: "billing", alias: "Billing", address: "billing@example.invalid" }],
     });
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MailCard, {
+    return renderWith(client, MailCard, {
       layout: layouts, theme, host: { id: "host" }, agentId: "agent", item: { data: { id: "draft", botId: "primary", kind: "send" } },
-    })));
+    });
   }
   const pending = render("awaiting_confirmation");
   assert.match(pending, /发票.pdf/);
@@ -1360,16 +1201,11 @@ test("mail review renders an editable suggestion and hides confirmation on an in
 });
 
 test("default mailbox field offers recovery for disabled sending and retries list errors", async () => {
-  const { AssistantSettings } = loadModule(resolve(import.meta.dirname, "../client/settings"));
-  const { setMailSettingsNavigation } = loadModule(resolve(import.meta.dirname, "../client/mail-settings"));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const mail = ["assistants", fixture.id, "mail", "host"];
   client.setQueryData(["assistants", fixture.id, "details", "host"], { bot: { ...fixture, defaultMailboxId: "work" } });
   client.setQueryData(mail, { connections: [], defaultMailboxIssue: { id: "work", reason: "send_disabled" } });
-  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AssistantSettings, {
-    theme, id: fixture.id, hostId: "host", currentHostId: "host", currentHostLabel: "Host", hosts: hostSummaries,
-    live: false, onClose() {},
-  })));
+  const render = () => renderSettings(client);
   let opened = false;
   const unregister = setMailSettingsNavigation("host", () => { opened = true; });
   try {
@@ -1389,27 +1225,24 @@ test("default mailbox field offers recovery for disabled sending and retries lis
 });
 
 test("the shared Select keeps the selected choice and reports a new value once", () => {
-  const { AgentSelect } = loadModule(resolve(import.meta.dirname, "../client/bot-agent-settings"));
-  const changes = [];
-  let closed = 0;
+  const calls = [];
   const choices = [{ label: "Webhook", value: "webhook" }, { label: "GitHub", value: "github" }];
   const markup = renderToStaticMarkup(createElement(AgentSelect, {
-    theme, expanded: true, onToggle() {}, onClose() { closed++; },
-    field: { key: "source", label: "Event source", value: "webhook", choices, change: (value) => changes.push(value) },
+    theme, expanded: true, onToggle() {}, onClose: () => calls.push("close"),
+    field: { key: "source", label: "Event source", value: "webhook", choices, change: value => calls.push(value) },
   }));
 
   assert.match(markup, /role="listbox" aria-label="Event source"/);
+  assert.doesNotMatch(markup, /aria-multiselectable/);
   assert.match(markup, /aria-label="Webhook" aria-selected="true"/);
   assert.match(markup, /aria-label="GitHub" aria-selected="false"/);
   pressHandlers.get("Webhook")();
-  assert.deepEqual(changes, []);
+  assert.deepEqual(calls, ["close"]);
   pressHandlers.get("GitHub")();
-  assert.deepEqual(changes, ["github"]);
-  assert.equal(closed, 2);
+  assert.deepEqual(calls, ["close", "github", "close"]);
 });
 
 test("the review dialog uses the host modal and forwards dismissal", () => {
-  const { ReviewDialog } = loadModule(resolve(import.meta.dirname, "../client/review-dialog"));
   const kit = stubs["@getpaseo/plugin/client/ui"];
   const modal = kit.Modal;
   const native = stubs["react-native"];
@@ -1461,7 +1294,6 @@ test("the review dialog uses the host modal and forwards dismissal", () => {
 });
 
 test("a Select placeholder stays in the trigger and never appears as an option", () => {
-  const { Select } = loadModule(resolve(import.meta.dirname, "../client/rnr/select"));
   const changes = [];
   const props = {
     theme, label: "Mailbox", value: "", placeholder: "Choose a mailbox", expanded: true,
@@ -1489,20 +1321,17 @@ test("a Select placeholder stays in the trigger and never appears as an option",
 });
 
 test("a dispatch stopped for approval links to its source and run in the Bot chat", () => {
-  const { ScheduledResult } = loadModule(resolve(import.meta.dirname, "../client/schedule-result"));
   const client = new QueryClient();
   client.setQueryData(["schedule-run-agent", "host", "run"], { id: "run" });
-  const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-    createElement(ScheduledResult, { theme, layout: layouts, host: { id: "host" }, item: { data: {
-      state: "permission", permissionStopped: true, name: "Release", text: "", botId: "primary", runAgentId: "run",
-      dispatch: { id: "run", sourceUrl: "https://example.org/release" },
-    } } })));
+  const markup = renderWith(client, ScheduledResult, { theme, layout: layouts, host: { id: "host" }, item: { data: {
+    state: "permission", permissionStopped: true, name: "Release", text: "", botId: "primary", runAgentId: "run",
+    dispatch: { id: "run", sourceUrl: "https://example.org/release" },
+  } } });
   assert.match(markup, /Release.*scheduleRunPermission.*schedulePermissionAction.*dispatchSourceLink.*viewScheduleRun/);
   assert.doesNotMatch(markup, /viewSchedulePermissions|schedulePermissionsFuture/);
 });
 
 test("a successful Hub run identifies the outcome and start time alongside the activity link", () => {
-  const { ScheduledResult } = loadModule(resolve(import.meta.dirname, "../client/schedule-result"));
   const startedAt = "2026-04-21T12:00:00Z";
   const markup = renderToStaticMarkup(createElement(ScheduledResult, { theme, layout: layouts, item: { data: {
     state: "completed", name: "Release", text: "All checks passed", hubUrl: "https://example.org/activity", startedAt,
@@ -1511,53 +1340,35 @@ test("a successful Hub run identifies the outcome and start time alongside the a
   assert.ok(markup.includes(new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(new Date(startedAt))));
 });
 
-test("a member bubble opens its own session during generation and renders the public reply in place", async () => {
-  const { TeamRow } = loadModule(resolve(import.meta.dirname, "../client/teams"));
-  const sdk = stubs["@getpaseo/plugin/client"];
-  const original = sdk.useRpc;
-  const client = new QueryClient();
-  const visits = [];
+test("a member bubble opens its own session during generation and renders the public reply in place", async t => {
+  const { client, calls, visits, render: row } = teamRow(t);
   const task = { id: "task", owner: "primary", state: "working" };
   const bubble = { id: "delivery", taskId: task.id, member: "primary", at: 100 };
   client.setQueryData(["assistants", "list"], { bots: [fixture] });
-  sdk.useRpc = () => async input => {
-    assert.equal(input.op, "child");
-    assert.equal(input.main, "main");
-    return { main: input.target };
-  };
   const render = (state, postId) => {
     client.setQueryData(["teams", "host"], {
       teams: [{ id: "team", members: ["primary", "other"] }],
       sessions: [{ main: "main", team: "team", approvals: {}, children: { primary: "one", other: "two" },
         tasks: [{ ...task, state }], bubbles: [{ ...bubble, postId }] }],
     });
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(TeamRow, { host: { id: "host" }, theme, agentId: "main", item: { data: { kind: "member", id: "delivery" } },
-        navigate: id => visits.push(id) })));
+    return row("member", bubble.id);
   };
-  try {
-    pressHandlers.clear();
-    assert.match(render("working"), /teamWorking/);
-    await pressHandlers.get("Ally · teamDetails")();
-    assert.deepEqual(visits, ["one"]);
-    const stopped = render("stopped");
-    assert.match(stopped, /teamResume/);
-    assert.doesNotMatch(stopped, /teamWorking/);
-    client.setQueryData(["team-row", "host", "main", "response"], {
-      post: { id: "response", agentId: "one", author: fixture, at: 200, text: "Review ready" },
-    });
-    const completed = render("complete", "response");
-    assert.equal(completed.match(/Review ready/g)?.length, 1);
-    assert.doesNotMatch(completed, /teamWorking/);
-  } finally {
-    sdk.useRpc = original;
-    pressHandlers.clear();
-    client.clear();
-  }
+  assert.match(render("working"), /teamWorking/);
+  await pressHandlers.get("Ally · teamDetails")();
+  assert.deepEqual(calls, [{ op: "child", main: "main", id: "delivery", target: "one" }]);
+  assert.deepEqual(visits, ["one"]);
+  const stopped = render("stopped");
+  assert.match(stopped, /teamResume/);
+  assert.doesNotMatch(stopped, /teamWorking/);
+  client.setQueryData(["team-row", "host", "main", "response"], {
+    post: { id: "response", agentId: "one", author: fixture, at: 200, text: "Review ready" },
+  });
+  const completed = render("complete", "response");
+  assert.equal(completed.match(/Review ready/g)?.length, 1);
+  assert.doesNotMatch(completed, /teamWorking/);
 });
 
 test("Team tiles combine all sessions without mixing badges between teams", () => {
-  const { teamTiles } = loadModule(resolve(import.meta.dirname, "../client/teams"));
   const teams = ["a", "b", "c"].map(id => ({ id, name: id }));
   const sessions = [
     { team: "a", main: "one", unread: "first", approvals: {}, tasks: [{ state: "working" }] },
@@ -1573,7 +1384,6 @@ test("Team tiles combine all sessions without mixing badges between teams", () =
 });
 
 test("specific errors take precedence over schedule and missing-resource fallbacks", () => {
-  const { assistantErrorKey } = loadModule(resolve(import.meta.dirname, "../client/data"));
   for (const [code, expected] of [
     ["MAIL_DRAFT_NOT_FOUND", "mailReviewAgain"], ["SCHEDULE_HOST_MODEL_REFERENCE_UNSUPPORTED", "scheduleModelReferenceUnavailable"],
     ["SCHEDULE_HOST_OFFLINE", "taskUnavailable"], ["BOT_NOT_FOUND", "stale"], ["constructor", "failed"], ["", "failed"],
@@ -1581,13 +1391,7 @@ test("specific errors take precedence over schedule and missing-resource fallbac
 });
 
 test("custom profile shows the host library, chosen artwork and individual color controls", (t) => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
-  Object.defineProperty(globalThis, "document", { configurable: true, value: {} });
-  t.after(() => {
-    if (previous) Object.defineProperty(globalThis, "document", previous);
-    else delete globalThis.document;
-  });
-  const { AssistantSettings } = loadModule(resolve(import.meta.dirname, "../client/settings"));
+  mockBrowser(t, { document: {} });
   const client = new QueryClient();
   const source = "19f7fbee-c17f-4055-b82b-760836ff9f90";
   const avatar = { name: "bunny.json", revision: source, source, tint: "#FBA414" };
@@ -1597,10 +1401,7 @@ test("custom profile shows the host library, chosen artwork and individual color
   client.setQueryData(["assistants", fixture.id, "details", "host"], { bot: { ...fixture, avatar } });
   client.setQueryData(["avatar-library", "host"], [{ id: source, name: avatar.name, thumbnail: "bunny" },
     { id: "cat", name: "cat.json", thumbnail: "cat" }]);
-  const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(AssistantSettings, {
-    theme, id: fixture.id, hostId: "host", currentHostId: "host", currentHostLabel: "Host",
-    hosts: hostSummaries, live: false, onClose() {},
-  })));
+  const markup = renderSettings(client);
   const selected = markup.match(/aria-label="bunny.json" aria-selected="true"[^>]*>(.*?)<\/button>/)?.[1];
   assert.match(selected, /width:32px;height:32px/);
   assert.match(selected, /src="orange-bunny"/);
@@ -1618,7 +1419,6 @@ test("custom profile shows the host library, chosen artwork and individual color
 });
 
 test("replay excerpts lead with aligned timecodes and preserve ordinary recap labels", () => {
-  const { MeetingRecapCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const items = [{ label: "我方", text: "检查进度", seq: 1 }, { label: "对方", text: "周五确认", seq: 2 }];
   const notes = { title: "Review", topics: [{ heading: "Discussion", items }] };
   const render = replay => {
@@ -1627,13 +1427,13 @@ test("replay excerpts lead with aligned timecodes and preserve ordinary recap la
     if (replay) assert.match(html, /aria-label="meetingMic".*检查进度.*aria-label="meetingSystem".*周五确认/);
     return html.replace(/<[^>]+>/g, "");
   };
-  assert.match(render(true), /00:00:20检查进度01:00:01周五确认/);
-  assert.doesNotMatch(render(true), /我方|对方/);
+  const replay = render(true);
+  assert.match(replay, /00:00:20检查进度01:00:01周五确认/);
+  assert.doesNotMatch(replay, /我方|对方/);
   assert.match(render(false), /我方.*检查进度.*对方.*周五确认/);
 });
 
 test("Minutes without HtmlFrame retains overview, checks, owners and evidence times", () => {
-  const { MeetingRecapCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const notes = { title: "Review", overview: { headline: "Start small", summary: "Test with one team.", seq: 1 },
     topics: [{ heading: "Pilot", items: [{ kind: "verify", label: "Scope", text: "Pending", seq: 2 },
       { kind: "action", label: "Lee", text: "Collect results", seq: 3 }] },
@@ -1649,14 +1449,12 @@ test("Minutes without HtmlFrame retains overview, checks, owners and evidence ti
 });
 
 test("connection settings omit Minutes even when the host has saved its configuration", () => {
-  const { ConnectSettings } = loadModule(resolve(import.meta.dirname, "../client/connect"));
   const client = new QueryClient();
   client.setQueryData(["assistants", "", "mail-settings", "host"], { connections: [] });
   const connected = { kind: "connected", account: "Demo", revision: "19f7fbee-c17f-4055-b82b-760836ff9f90" };
   for (const minutes of [connected, { kind: "starting" }, { kind: "connect" }]) {
     client.setQueryData(["connect-apps", "host"], { minutes, composio: connected });
-    const markup = renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(ConnectSettings, { theme, hostId: "host", mailInitially: false })));
+    const markup = renderWith(client, ConnectSettings, { theme, hostId: "host", mailInitially: false });
     const text = markup.replace(/<[^>]+>/g, "");
     assert.ok(!text.includes("connectMinutesDescription"), text);
     assert.ok(text.includes("ComposioconnectConnectedconnectDetailsconnectComposioDescription"), text);
@@ -1665,7 +1463,6 @@ test("connection settings omit Minutes even when the host has saved its configur
 });
 
 test("GitHub events use the shared multiselect and toggle without closing", () => {
-  const { GitHubEventSelect } = loadModule(resolve(import.meta.dirname, "../client/github-event-select"));
   let events = ["pull_request.opened"];
   const render = () => renderToStaticMarkup(createElement(GitHubEventSelect, {
     theme, t: translator, events, narrow: true, open: "event", setOpen: assert.fail,
@@ -1683,23 +1480,7 @@ test("GitHub events use the shared multiselect and toggle without closing", () =
   assert.match(render(), /githubChoose/);
 });
 
-test("the shared single select still closes on selection", () => {
-  const { Select } = loadModule(resolve(import.meta.dirname, "../client/rnr/select"));
-  const calls = [];
-  const html = renderToStaticMarkup(createElement(Select, {
-    theme, label: "Source", value: "github", expanded: true,
-    choices: [{ value: "github", label: "GitHub" }, { value: "webhook", label: "Webhook" }],
-    onChange: (value) => calls.push(value), onClose: () => calls.push("close"),
-  }));
-  assert.doesNotMatch(html, /aria-multiselectable/);
-  pressHandlers.get("Webhook")();
-  assert.deepEqual(calls, ["webhook", "close"]);
-});
-
 test("event editor and chat show the same choices and connection actions are independent", () => {
-  const { translations } = loadModule(resolve(import.meta.dirname, "../client/strings"));
-  const { EventTaskEditor, EventTaskList } = loadModule(resolve(import.meta.dirname, "../client/event-tasks"));
-  const { DialogReviewContent } = loadModule(resolve(import.meta.dirname, "../client/review-panel"));
   const task = { id: "demo", enabled: true, revision: 1, prompt: "Review",
     trigger: { source: "github", repository: "demo/repo", events: ["issues.opened", "pull_request.opened"] },
     agent: { provider: "codex", model: "demo", modeId: "ask" } };
@@ -1710,13 +1491,13 @@ test("event editor and chat show the same choices and connection actions are ind
     const t = (key) => translations[key]?.[column] ?? key;
     const actions = [];
     const props = { theme, data: { t }, id: "demo", onEdit: (item) => actions.push(item.id), onConnect: (id) => actions.push("connect " + id) };
-    const render = (component, extra) => renderToStaticMarkup(createElement(QueryClientProvider, { client },
-      createElement(component, { ...props, ...extra })));
+    const render = (component, extra) => renderWith(client, component, { ...props, ...extra });
     assert.ok(render(EventTaskEditor, { task }).includes(names));
     assert.ok(render(DialogReviewContent, { t, draft: { kind: "event-task.change", action: "create", after: task } }).includes(names));
     pressHandlers.clear();
     const html = render(EventTaskList);
-    assert.ok(html.indexOf(t("eventWaiting")) < html.indexOf(t("eventConnect")));
+    const waiting = html.indexOf(t("eventWaiting"));
+    assert.ok(waiting >= 0 && waiting < html.indexOf(t("eventConnect")));
     for (const label of ["demo/repo", t("eventWebhook")]) {
       const find = (action) => [...pressHandlers].find(([name]) => name?.includes(label) && name.includes(t(action)))[1];
       find("eventConnect")();
@@ -1726,145 +1507,112 @@ test("event editor and chat show the same choices and connection actions are ind
   }
 });
 
-test("each client keeps chat controls until its matching live meeting pill mounts", t => {
-  const ui = stubs["@getpaseo/plugin/client/ui"];
+const meetingProps = { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } };
+const meetingKey = ["minutes", "agent", "demo", "host"];
+
+function meetingClients(t, delivery) {
   const sdk = stubs["@getpaseo/plugin/client"];
-  ui.ComposerPill = ({ label }) => createElement("button", {}, label);
-  t.after(() => { delete ui.ComposerPill; effects = undefined; });
-  let statuses = ["live"], id;
   t.mock.method(sdk, "useSubscription", (_, input, listener) => {
+    assert.equal(input.agentId, "agent");
     const sent = require("react").useRef(false);
-    if (id && !sent.current && !input.id) {
+    if (delivery.id && !sent.current && !input.id) {
       sent.current = true;
-      listener({ id });
+      listener({ id: delivery.id });
     }
     const [step, advance] = useState(0);
-    if (step + 1 < statuses.length) advance(step + 1);
-    return { status: statuses[step] };
+    if (step + 1 < delivery.statuses.length) advance(step + 1);
+    return { status: delivery.statuses[step] };
   });
-  const { registerMeetingConsole } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
-  const cache = new QueryClient();
-  t.after(() => cache.clear());
-  const props = { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } };
+  const ui = { ...stubs["@getpaseo/plugin/client/ui"], ComposerPill: ({ label }) => createElement("button", {}, label) };
+  const { registerMeetingConsole } = loadPlugin({ ...stubs, "@getpaseo/plugin/client/ui": ui });
+  return () => {
+    let Entry;
+    const registration = registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; return () => {}; } }, cache);
+    const render = () => renderToStaticMarkup(createElement(Entry, meetingProps));
+    return { render, card: () => renderWith(cache, registration.Card, meetingProps), mount: () => mount(render) };
+  };
+}
+
+test("each client keeps chat controls until its matching live meeting pill mounts", t => {
+  const delivery = { statuses: ["live"] };
+  const client = meetingClients(t, delivery);
   for (const key of ["demo", "other"]) cache.setQueryData(["minutes", "agent", key, "host"], {
     id: key, state: "active", local: true, mode: "called", elapsedMs: 1000, audio: {}, gaps: [], language: { output: "original" },
   });
-  function client() {
-    let Entry;
-    const registration = registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; return () => {}; } }, cache);
-    return {
-      card: () => renderToStaticMarkup(createElement(QueryClientProvider, { client: cache },
-        createElement(registration.Card, props))),
-      mount() {
-        effects = [];
-        const html = renderToStaticMarkup(createElement(Entry, props));
-        const cleanups = effects.map(effect => effect()).filter(Boolean);
-        effects = undefined;
-        return { html, unmount: () => cleanups.forEach(cleanup => cleanup()) };
-      },
-    };
-  }
   const first = client(), second = client();
   assert.equal(second.mount().html, "");
   assert.match(second.card(), /minutesEnd.*minutesPause/);
-  id = "demo";
+  delivery.id = "demo";
   const live = first.mount();
   assert.match(live.html, /meeting-pill-time/);
   assert.equal(first.card(), "");
   assert.match(second.card(), /minutesEnd.*minutesPause/);
   live.unmount();
-  statuses = ["live", "live", "connecting", "live"];
-  assert.equal(first.mount().html, "");
-  assert.match(first.card(), /minutesEnd.*minutesPause/);
-  for (const status of ["closed", "connecting", "error"]) {
-    statuses = ["live", "live", status];
+  for (const end of [["connecting", "live"], ["closed"], ["connecting"], ["error"]]) {
+    delivery.statuses = ["live", "live", ...end];
     assert.equal(first.mount().html, "");
     assert.match(first.card(), /minutesEnd.*minutesPause/);
   }
-  statuses = ["live"];
-  id = "other";
+  delivery.statuses = ["live"];
+  delivery.id = "other";
   const other = first.mount();
   assert.match(first.card(), /minutesEnd.*minutesPause/);
   other.unmount();
-  statuses = ["connecting", "connecting", "live"];
-  id = "demo";
+  delivery.statuses = ["connecting", "connecting", "live"];
+  delivery.id = "demo";
   const recovered = first.mount();
   assert.equal(first.card(), "");
   recovered.unmount();
   assert.match(first.card(), /minutesEnd.*minutesPause/);
   for (const expired of [null, { state: "cancelled" }]) {
-    cache.setQueryData(["minutes", "agent", "demo", "host"], expired);
+    cache.setQueryData(meetingKey, expired);
     assert.equal(first.card(), "");
   }
 });
 
-test("the composer shows a single owner meeting with elapsed time visible before a long title", () => {
-  const ui = stubs["@getpaseo/plugin/client/ui"];
-  const sdk = stubs["@getpaseo/plugin/client"];
-  const subscribe = sdk.useSubscription;
-  const client = new QueryClient();
-  try {
-    ui.ComposerPill = ({ label }) => createElement("button", {}, label);
-    sdk.useSubscription = (_, { agentId }, listener) => {
-      assert.equal(agentId, "agent");
-      const sent = require("react").useRef(false);
-      if (!sent.current) {
-        sent.current = true;
-        listener({ id: "demo" });
-      }
-      return { status: "live" };
-    };
-    const { registerMeetingConsole } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
-    let Entry;
-    registerMeetingConsole({ addComposerPillItem(item) { Entry = item.Component; } }, client);
-    function render(state, extra = {}) {
-      client.setQueryData(["minutes", "agent", "demo", "host"], {
-        title: "Quarterly inventory and purchasing review", state, elapsedMs: 3732000, ...extra,
-      });
-      return renderToStaticMarkup(createElement(Entry, { theme, layout: layouts, agentId: "agent", host: { id: "host" } }));
-    }
-    for (const state of ["active", "paused"]) {
-      assert.match(render(state), /<span data-testid="meeting-pill-time">01:02:12<\/span> .*Quarterly/);
-    }
-    const recap = { hasText: true };
-    assert.match(render("done", { recap, listener: "starting" }), /meetingReading/);
-    assert.match(render("done", { recap, listener: "listening" }), /meetingReading/);
-    assert.match(render("done", { recap, listener: "finished" }), /meetingWriting/);
-    assert.match(render("done", { recap, listener: "interrupted", canReconnect: true }), /minutesResumeNotes/);
-    assert.equal(render("done", { recap, listener: "interrupted", canReconnect: false }), "");
-    assert.equal(render("done", { recap, listener: "finished", published: true }), "");
-    assert.equal(render("done", { recap: { hasText: false } }), "");
-    assert.equal(render("done"), "");
-    assert.equal(render("cancelled"), "");
-  } finally {
-    client.clear();
-    sdk.useSubscription = subscribe;
-    delete ui.ComposerPill;
+test("the composer shows a single owner meeting with elapsed time visible before a long title", t => {
+  const createClient = meetingClients(t, { statuses: ["live"], id: "demo" });
+  const client = createClient();
+  function render(state, extra = {}) {
+    cache.setQueryData(meetingKey, {
+      title: "Quarterly inventory and purchasing review", state, elapsedMs: 3732000, ...extra,
+    });
+    return client.render();
   }
+  for (const state of ["active", "paused"]) {
+    assert.match(render(state), /<span data-testid="meeting-pill-time">01:02:12<\/span> .*Quarterly/);
+  }
+  const recap = { hasText: true };
+  for (const listener of ["starting", "listening"]) assert.match(render("done", { recap, listener }), /meetingReading/);
+  assert.match(render("done", { recap, listener: "finished" }), /meetingWriting/);
+  assert.match(render("done", { recap, listener: "interrupted", canReconnect: true }), /minutesResumeNotes/);
+  assert.equal(render("done", { recap, listener: "interrupted", canReconnect: false }), "");
+  assert.equal(render("done", { recap, listener: "finished", published: true }), "");
+  assert.equal(render("done", { recap: { hasText: false } }), "");
+  assert.equal(render("done"), "");
+  assert.equal(render("cancelled"), "");
 });
 
 test("meeting progress follows source checks, speech, stopping and recap generation", () => {
-  const { MeetingCard } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const client = new QueryClient();
-  const render = (state, backlog = 0, gaps = [], extra = {}, consoleState) => {
-    client.setQueryData(["minutes", "agent", "demo", "host"], {
+  const render = (state, { backlog = 0, gaps = [], consoleState, ...extra } = {}) => {
+    client.setQueryData(meetingKey, {
       state, connected: true, local: true, name: "Bot", environment: "offline", mode: "called", elapsedMs: 1000,
       language: { output: "original" }, audio: { mic: "speaking", backlog }, gap: !!gaps.length, gaps, ...extra,
     });
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MeetingCard,
-      { consoleState, theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data: { id: "demo" } } })));
+    return renderWith(client, MeetingCard, { ...meetingProps, consoleState });
   };
   for (const state of ["draft", "active", "paused", "checking", "stopping"]) {
-    assert.equal(render(state, 0, [], {}, "visible"), "");
+    assert.equal(render(state, { consoleState: "visible" }), "");
   }
-  assert.match(render("done", 0, [], {
-    listener: "finished", recap: { hasText: true, output: "original", pauses: [], elapsedMs: 5000 },
-  }, "visible"), /minutesTailRead/);
+  assert.match(render("done", {
+    consoleState: "visible", listener: "finished", recap: { hasText: true, output: "original", pauses: [], elapsedMs: 5000 },
+  }), /minutesTailRead/);
   client.setQueryData(["meeting-latest", "agent", "demo"], { text: "预算调整", source: "system", elapsedMs: 9000 });
-  const compact = render("active", 0, [], { id: "demo" }).replace(/<[^>]+>/g, "");
+  const compact = render("active", { id: "demo" }).replace(/<[^>]+>/g, "");
   assert.match(compact, /预算调整/);
   assert.doesNotMatch(compact, /meetingOtherSide|00:09/);
-  const devices = (mic, system) => render("active", 0, [], {
+  const devices = (mic, system) => render("active", {
     host: "Studio Mac", device: "USB Mic", environment: system ? "online" : "offline",
     audio: { mic, system, output: "Desk speakers", backlog: 0 },
   });
@@ -1878,13 +1626,13 @@ test("meeting progress follows source checks, speech, stopping and recap generat
   assert.match(devices("quiet", "recovering"), /meetingRecovering/);
   assert.match(render("checking"), /aria-label="minutesChecking"/);
 
-  for (const markup of [render("paused", 240), render("active", 240), render("active"), render("active", 12000)]) {
-    assert.doesNotMatch(markup, /meetingRecognizing/);
+  for (const [state, backlog] of [["paused", 240], ["active", 240], ["active", 0], ["active", 12000]]) {
+    assert.doesNotMatch(render(state, { backlog }), /meetingRecognizing/);
   }
   assert.match(render("stopping"), /aria-label="minutesStopCheck"/);
   assert.doesNotMatch(render("stopFailed"), /minutesStopCheck/);
   assert.match(render("processing"), /aria-label="minutesProcessing"/);
-  const recap = (listener, hasText = true, published = false) => render("done", 0, [], {
+  const recap = (listener, hasText = true, published = false) => render("done", {
     listener, published, recap: { hasText, output: "original", pauses: [], elapsedMs: 5000 },
   });
   for (const state of ["starting", "listening"]) assert.match(recap(state), /aria-label="minutesTail"/);
@@ -1892,14 +1640,14 @@ test("meeting progress follows source checks, speech, stopping and recap generat
   for (const markup of [recap("interrupted"), recap("finished", false), recap("finished", true, true), recap(undefined)]) {
     assert.doesNotMatch(markup, /minutesTail/);
   }
-  const many = render("active", 0, Array.from({ length: 32 }, (_, i) => ({ source: "mic", from: i * 1000, to: i * 1000 + 300 })));
+  const gaps = Array.from({ length: 32 }, (_, i) => ({ source: "mic", from: i * 1000, to: i * 1000 + 300 }));
+  const many = render("active", { gaps });
   assert.match(many, /meetingGapDetails/);
   assert.doesNotMatch(many, /00:00:31/);
   client.clear();
 });
 
 test("live and final transcript rows pair time and speech with accessible audio icons", () => {
-  const { Transcript } = loadModule(resolve(import.meta.dirname, "../client/meetings"));
   const client = new QueryClient();
   for (const state of ["active", "done"]) {
     const meeting = { local: true, state, connected: true, transcriptAvailable: true, audio: { backlog: 200 } };
@@ -1910,8 +1658,7 @@ test("live and final transcript rows pair time and speech with accessible audio 
     client.setQueryData(["minutes-transcript", "agent", "demo", state === "done", undefined], {
       meeting, transcript: { lines, partial: { text: "还要测试", source: "mic", elapsedMs: 2000 } },
     });
-    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript,
-      { theme, meeting, agentId: "agent", id: "demo", inline: state === "active", close() {} })));
+    const html = renderWith(client, Transcript, { theme, meeting, agentId: "agent", id: "demo", inline: state === "active", close() {} });
     const visible = html.replace(/<[^>]+>/g, "");
     assert.match(visible, /00:00.*什么时候上线.*00:01.*周五/);
     assert.doesNotMatch(html, /meetingOtherSide|meetingMySide|meetingRecognizing/);
@@ -1936,12 +1683,11 @@ test("a small upward scroll holds the transcript until the reader returns to the
     props.ref.current = { scrollToEnd() { jumps++; } };
     return null;
   });
-  const { Transcript } = loadModule(resolve(import.meta.dirname, "../client/meetings"), new Map());
+  const { Transcript } = loadPlugin();
   const scroll = y => viewer.onScroll({ nativeEvent: {
     contentSize: { height: 600 }, layoutMeasurement: { height: 200 }, contentOffset: { y },
   } });
-  renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(Transcript,
-    { theme, meeting, agentId: "agent", id: "demo", close() {} })));
+  renderWith(client, Transcript, { theme, meeting, agentId: "agent", id: "demo", close() {} });
   scroll(384);
   viewer.onContentSizeChange(300, 660);
   viewer.onLayout();
@@ -1953,13 +1699,12 @@ test("a small upward scroll holds the transcript until the reader returns to the
 });
 
 function reviewRenderer(t, data) {
-  const { ObsidianReview } = loadModule(resolve(import.meta.dirname, "../client/obsidian-review"));
   const client = new QueryClient();
   t.after(() => client.clear());
   return status => {
     client.setQueryData(["obsidian-review", "host", "agent", data.id], status);
-    return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(ObsidianReview,
-      { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data } }))).replace(/<[^>]*>/g, "");
+    const html = renderWith(client, ObsidianReview, { theme, layout: layouts, agentId: "agent", host: { id: "host" }, item: { data } });
+    return html.replace(/<[^>]*>/g, "");
   };
 }
 

@@ -1,29 +1,38 @@
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createStore } from "../server/store.ts";
+import { assistantRpc } from "../shared/bots.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
+
+test("a peer can inspect an uninitialized host without seeding it, and only the first initialization wins", async t => {
+  const root = await tempDir(t);
+  const store = createStore(root, false);
+  assert.equal(await store.snapshot(), null);
+  assert.deepEqual(await Promise.all([store.snapshot(false), store.snapshot(true)]), [[], []]);
+  assert.deepEqual(await createStore(root).list(), []);
+});
 
 test("initializes Ally once and keeps it deleted after the store reopens", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const [primary] = await store.list();
   assert.equal(primary.name, "Ally");
   assert.equal(primary.portrait, "square");
   assert.equal(primary.color, "#83CBAC");
   assert.equal(primary.primary, true);
+  await store.writeMcp(primary.id, 0, { revision: 1, servers: [] });
+  assert.deepEqual(await store.lookup(primary.id), primary);
   await store.update(primary.id, { name: "小爱" });
   assert.deepEqual((await createStore(root).list()).map((bot) => bot.name), ["小爱"]);
   await store.remove(primary.id);
+  assert.equal(await store.lookup(primary.id), undefined);
   assert.deepEqual(await createStore(root).list(), []);
 });
 
 test("serializes creation and creates isolated assistant records", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const [first, second] = await Promise.all([store.create({ name: "周报" }), store.create({ name: "研究" })]);
   assert.notEqual(first.id, second.id);
@@ -31,10 +40,7 @@ test("serializes creation and creates isolated assistant records", async (t) => 
 });
 
 test("updates the memory setting without resubmitting the assistant profile", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { assistantRpc } = await import("../shared/bots.ts");
-  const { createStore } = await import("../server/store.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const bot = await store.create({ name: "编辑助手", role: "整理资料" });
   const update = assistantRpc.input.parse({ op: "update", id: bot.id, profile: { memoryEnabled: false } });
@@ -46,9 +52,7 @@ test("updates the memory setting without resubmitting the assistant profile", as
 });
 
 test("replaces retired avatar IDs without losing the saved colors", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   const [primary] = await store.list();
   await writeFile(join(root, "assistants.json"), JSON.stringify([
@@ -61,9 +65,7 @@ test("replaces retired avatar IDs without losing the saved colors", async (t) =>
 });
 
 test("keeps a completed turn unread until that result is viewed", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-bots-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { createStore } = await import("../server/store.ts");
+  const root = await tempDir(t);
   const store = createStore(root);
   await store.bind("primary", "chat");
   await store.recordResult("primary", "chat", false);

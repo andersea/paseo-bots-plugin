@@ -1,20 +1,21 @@
+import { serviceDir, tempDir } from "./fixtures/temp-dir.mjs";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { createServer } from "node:net";
-import { once } from "node:events";
-import { join } from "node:path";
 import test from "node:test";
-import { mailDraft, mailDraftChange, matchMail } from "../shared/mail.ts";
-import { eventTaskConfig } from "../shared/event-tasks.ts";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { join } from "node:path";
 import { createEventTasks } from "../server/event-tasks.ts";
-import { withImap } from "../server/mail-imap.ts";
-import { mailFetch } from "../server/mail-http.ts";
-import { createMailOperations } from "../server/mail-operations.ts";
-import { createMailManagement } from "../server/mail-management.ts";
 import { createMailConnections, mailTransport } from "../server/mail-connections.ts";
+import { createMailDrafts } from "../server/mail-drafts.ts";
+import { mailFetch } from "../server/mail-http.ts";
+import { withImap } from "../server/mail-imap.ts";
+import { createMailManagement } from "../server/mail-management.ts";
+import { createMailOperations } from "../server/mail-operations.ts";
 import { createMailSend } from "../server/mail-send.ts";
+import { eventTaskConfig } from "../shared/event-tasks.ts";
+import { mailDraft, mailDraftChange, matchMail } from "../shared/mail.ts";
 
 test("mail clients tunnel through the terminal proxy and respect NO_PROXY", { timeout: 4000 }, async (t) => {
   const requests = [];
@@ -73,9 +74,7 @@ test("Pi mail event drafts and confirmation accept the provider default mode", (
 });
 
 test("confirmed mail drafts recover a chat receipt once without publishing a pending draft", async (t) => {
-  const { createMailDrafts } = await import("../server/mail-drafts.ts");
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-activation-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const drafts = createMailDrafts(root);
   const id = await drafts.save("primary", "chat", { prompt: "Report", filters: [] });
   const taskId = randomUUID();
@@ -95,9 +94,12 @@ test("confirmed mail drafts recover a chat receipt once without publishing a pen
 });
 
 test("mail cursor and run survive reopen and filter-only edits without queuing the same delivery twice", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-event-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const tasks = createEventTasks(root);
+  const root = await tempDir(t);
+  let subscriptions, pending;
+  const tasks = createEventTasks(root, undefined, {
+    inbox() { subscriptions = tasks.mailSubscriptions(); },
+    events() { pending = tasks.pending(); },
+  });
   const botId = "primary";
   const cursor = { kind: "imap", validity: "37", uid: 42 };
   const config = {
@@ -105,27 +107,30 @@ test("mail cursor and run survive reopen and filter-only edits without queuing t
     agent: { provider: "codex", model: "example", modeId: "example" }, prompt: "Report incoming mail",
   };
   const saved = await tasks.change(botId, { action: "create_event_task", task: config }, randomUUID(), cursor);
-  const [subscription] = await tasks.mailSubscriptions();
+  const [subscription] = await subscriptions;
+  assert.equal(subscription.id, saved.id);
   const next = { ...cursor, uid: 43 };
   const mail = { key: "uid:43", snapshot: { from: "billing@example.com", subject: "Invoice",
     receivedAt: "2026-01-01T00:00:00Z", bodyText: "Invoice contents", truncated: false } };
   await tasks.mailCommit(subscription, next, [mail]);
+  const [queued] = await pending;
   await tasks.change(botId, { action: "update_event_task", id: saved.id, revision: saved.revision,
     task: { ...config, trigger: { ...config.trigger, filters: [[{ field: "subject", operator: "contains", value: "Receipt" }]] } } });
   const reopened = createEventTasks(root);
   const [current] = await reopened.mailSubscriptions();
+  assert.deepEqual(await subscriptions, [current]);
   assert.deepEqual(current.mailCursor, next);
   assert.equal(await reopened.mailCommit(subscription, next, [mail]), undefined);
   const runs = await reopened.pending();
   assert.equal(runs.length, 1);
+  assert.equal(runs[0].id, queued.id);
   assert.equal(runs[0].prompt.includes(mail.snapshot.bodyText), false);
   assert.deepEqual(await reopened.mailSnapshot(botId, runs[0].id), mail.snapshot);
   await assert.rejects(reopened.mailSnapshot(randomUUID(), runs[0].id), /MAIL_CONTENT_UNAVAILABLE/);
 });
 
 test("an ambiguous Graph send is persisted as unknown and repeated calls do not submit again", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-send-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const connectionId = randomUUID();
   let submissions = 0;
   t.mock.method(globalThis, "fetch", (url) => {
@@ -170,8 +175,7 @@ test("an ambiguous Graph send is persisted as unknown and repeated calls do not 
 });
 
 test("a default change during send preparation invalidates the review before Graph submission", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-default-race-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const botId = "primary", connectionId = randomUUID(), agentId = randomUUID();
   const scope = { kind: "chat", agentId };
   const proposal = { defaultMailboxId: connectionId, reviewAgentId: agentId, recipients: ["recipient@example.invalid"] };
@@ -216,8 +220,7 @@ test("a default change during send preparation invalidates the review before Gra
 });
 
 test("legacy queued sends cannot be released and previously attempted sends retain an unknown outcome", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-legacy-delivery-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const connectionId = randomUUID(), agentId = randomUUID();
   const operation = { botId: "primary", connectionId, scope: { kind: "chat", agentId },
     actionId: randomUUID(), status: "queued", generation: "legacy", from: "sender@example.com",
@@ -238,8 +241,7 @@ test("legacy queued sends cannot be released and previously attempted sends reta
 });
 
 test("legacy connections keep the same ID and become accessible to all local Bots", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-shared-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const id = randomUUID(), botId = randomUUID(), other = randomUUID();
   await mkdir(join(root, "mail"));
   await writeFile(join(root, "mail", "connections.json"), JSON.stringify([{
@@ -257,9 +259,7 @@ test("legacy connections keep the same ID and become accessible to all local Bot
 });
 
 test("mark-read and trash honor exemptions and operate only on previewed messages", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-mark-read-"));
-  const abort = new AbortController();
-  t.after(async () => { abort.abort(); await rm(root, { recursive: true, force: true }); });
+  const { root, signal } = await serviceDir(t);
   const botId = randomUUID(), agentId = randomUUID(), connectionId = randomUUID();
   const file = join(root, "mail", "connections.json");
   const grant = { botId, folder: "inbox", capabilities: ["read", "markRead", "trash"] };
@@ -294,19 +294,19 @@ test("mark-read and trash honor exemptions and operate only on previewed message
     return Response.json(found);
   });
   const connections = createMailConnections(root);
-  const operations = createMailOperations(root, connections, {}, abort.signal);
+  const operations = createMailOperations(root, connections, {}, signal);
   const draft = await operations.prepareMark(botId, agentId, {});
   assert.equal(draft.count, 2);
   assert.equal((await operations.run(botId, agentId, draft.draftId, "exempt")).status, "pending");
   messages.get("two").parentFolderId = "archive";
   messages.set("new", { id: "new", isRead: false, parentFolderId: "inbox" });
   await Promise.all([operations.run(botId, agentId, draft.draftId, true), operations.run(botId, agentId, draft.draftId, true)]);
-  let result;
-  for (let index = 0; index < 100; index++) {
-    result = await operations.get(botId, agentId, draft.draftId);
-    if (result.status === "completed") break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  const completed = draftId => t.waitFor(async () => {
+    const result = await operations.get(botId, agentId, draftId);
+    assert.equal(result.status, "completed");
+    return result;
+  }, { interval: 5 });
+  const result = await completed(draft.draftId);
   assert.deepEqual([result.status, result.processed, result.skipped, result.failed], ["completed", 1, 1, 0]);
   assert.deepEqual(wrote, ["one"]);
 
@@ -317,11 +317,7 @@ test("mark-read and trash honor exemptions and operate only on previewed message
     assert.deepEqual(moved, []);
     assert.equal((await operations.run(botId, agentId, trash.draftId, "exempt")).status, "pending");
     await Promise.all([operations.run(botId, agentId, trash.draftId, true), operations.run(botId, agentId, trash.draftId, true)]);
-    for (let index = 0; index < 100; index++) {
-      if ((await operations.get(botId, agentId, trash.draftId)).status === "completed") break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal((await operations.get(botId, agentId, trash.draftId)).processed, 1);
+    assert.equal((await completed(trash.draftId)).processed, 1);
     assert.equal(messages.get("one").parentFolderId, "deleteditems");
     assert.deepEqual(moved, ["one"]);
   });
@@ -334,9 +330,7 @@ test("mark-read and trash honor exemptions and operate only on previewed message
   const search = await operations.search(botId, {});
   const specific = await operations.prepareMark(botId, agentId, { references: [search.messages[0].reference] });
   assert.equal((await operations.run(botId, agentId, specific.draftId, "exempt")).status, "processing");
-  for (let index = 0; index < 100 && !messages.get("new").isRead; index++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await completed(specific.draftId);
   assert.equal(messages.get("new").isRead, true);
   messages.get("new").isRead = false;
   const unconfirmed = await operations.prepareMark(botId, agentId, {});
@@ -353,16 +347,12 @@ test("mark-read and trash honor exemptions and operate only on previewed message
   const sameBot = (await operations.search(botId, {})).messages[0];
   const exemptTrash = await operations.prepareTrash(botId, agentId, sameBot.reference);
   assert.equal((await operations.run(botId, agentId, exemptTrash.draftId, "exempt")).status, "processing");
-  for (let index = 0; index < 100; index++) {
-    if ((await operations.get(botId, agentId, exemptTrash.draftId)).status === "completed") break;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await completed(exemptTrash.draftId);
   assert.deepEqual(moved, ["one", "new"]);
 });
 
 test("mail management recognizes an applied change after interruption before writing the draft result", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-mail-management-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const botId = randomUUID(), agentId = randomUUID(), id = randomUUID();
   await mkdir(join(root, "mail"));
   await writeFile(join(root, "mail", "connections.json"), JSON.stringify([{
@@ -387,8 +377,7 @@ test("mail management recognizes an applied change after interruption before wri
 });
 
 test("IMAP search falls back to headers after a server refusal and keeps filters across pages", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-imap-search-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const id = randomUUID();
   const account = { id, generation: "one", secret: { imap: {} }, folders: [{ id: "INBOX", inbox: true }] };
   const queries = [];
@@ -446,8 +435,7 @@ test("IMAP search falls back to headers after a server refusal and keeps filters
 });
 
 test("IMAP empty searches and transport failures never trigger a broader search", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-imap-empty-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const account = { id: randomUUID(), generation: "one", secret: { imap: {} }, folders: [{ id: "INBOX", inbox: true }] };
   const input = { connectionId: account.id, from: "billing@example.com" };
   const client = { mailbox: { uidValidity: 3 }, getMailboxLock: async () => ({ release() {} }),

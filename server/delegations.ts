@@ -3,6 +3,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoAgentConfig, PaseoAgentTimelineHandle, PaseoApi } from "@getpaseo/client";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import { messageIds, timelinePages, type TimelineEntry } from "./timeline.ts";
 import { createSerialQueue } from "./serial-queue.ts";
 import { readJson, writeJson } from "./json-file.ts";
 
@@ -59,32 +60,17 @@ type AgentIdentity = {
   metadata?: Readonly<RecordMap>;
 };
 type RecordMap = { [key: string]: unknown };
-type Page = Awaited<ReturnType<PaseoAgentTimelineHandle["refetch"]>>;
-type TimelineEntry = Page["entries"][number];
-
 function reason(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isMessage({ item }: TimelineEntry, id: string): boolean {
-  return (item.type === "user_message" && (item.clientMessageId === id || item.messageId === id)) ||
-    (item.type === "tool_call" && item.callId === "paseo-agent-message:" + id);
-}
-
 async function timelineFromMessage(timeline: PaseoAgentTimelineHandle, messageId: string) {
   const pages: TimelineEntry[][] = [];
-  let cursor: NonNullable<Page["startCursor"]> | undefined;
-  do {
-    const page: Page = await timeline.refetch({
-      ...(cursor ? { direction: "before", cursor } : { direction: "tail" }),
-      projection: "canonical", limit: 100,
-    });
-    if (page.error) throw new Error(page.error);
-    const index = page.entries.findIndex((entry) => isMessage(entry, messageId));
+  for await (const page of timelinePages(timeline, { limit: 100 })) {
+    const index = page.entries.findIndex(entry => messageIds(entry).includes(messageId));
     if (index >= 0) return [...page.entries.slice(index), ...pages.reverse().flat()];
     pages.push(page.entries);
-    cursor = page.hasOlder ? page.startCursor ?? undefined : undefined;
-  } while (cursor);
+  }
   return [];
 }
 

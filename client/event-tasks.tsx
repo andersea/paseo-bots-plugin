@@ -327,7 +327,6 @@ export function EventConnectionSettings(props: Props & { taskId: string; onClose
   const { t } = data;
   const { target } = useUiMetrics();
   const tasks = useEventTasks({ data, id, hostId });
-  const profiles = useAgentProviders(data, !!tasks.data?.some(({ agent }) => "profileId" in agent), hostId, id).data?.profiles;
   const task = tasks.data?.find(({ id }) => id === taskId);
   const connection = useQuery({
     queryKey: ["event-connection", hostId, id, taskId, task?.trigger.source],

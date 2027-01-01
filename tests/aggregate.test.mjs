@@ -1,14 +1,11 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { createPeerBotList } from "../server/aggregate.ts";
+import { createPeerBotList, mergeHostBots } from "../server/aggregate.ts";
 import { createHostCache } from "../server/host-cache.ts";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("the host cache updates archived Teams even when no Bot changes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-host-cache-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const cache = createHostCache(root);
   const team = { id: "4958df5c-8696-4e3b-ad71-f56ef45d52fc", name: "Studio", members: ["primary", "other"] };
   await cache.put("office", [], [team]);
@@ -57,44 +54,19 @@ test("other errors escape and the next list can retry immediately", async (t) =>
   assert.equal(list.mock.callCount(), 2);
 });
 
-test("mergeHostBots tags every bot with its host and orders the current host first", async () => {
-  const { mergeHostBots } = await import("../server/aggregate.ts");
-  const bot = (name) => ({ id: name, name });
-  const merged = mergeHostBots([
-    { hostId: "remote-b", hostLabel: "Server", bots: [bot("ServerBot")] },
-    { hostId: "self", hostLabel: "MacBook", bots: [bot("LocalBot")] },
-    { hostId: "remote-a", hostLabel: "Home", bots: [bot("HomeBot")] },
-  ], "self");
-  assert.deepEqual(merged.map((b) => b.name), ["LocalBot", "HomeBot", "ServerBot"]);
-  assert.deepEqual(merged.map((b) => [b.hostId, b.hostLabel]), [
-    ["self", "MacBook"], ["remote-a", "Home"], ["remote-b", "Server"],
+test("merging hosts preserves offline state, skips empty hosts and sorts peers even without a local entry", () => {
+  const self = { hostId: "self", hostLabel: "MacBook", bots: [{ id: "primary", name: "LocalBot" }] };
+  const peers = [
+    { hostId: "remote-a", hostLabel: "Server", bots: [{ id: "custom", name: "ServerBot" }] },
+    { hostId: "empty", hostLabel: "Offline", bots: [] },
+    { hostId: "remote-b", hostLabel: "Home", bots: [{ id: "primary", name: "HomeBot", offline: true }] },
+  ];
+  const expected = [
+    { id: "primary", hostId: "remote-b", hostLabel: "Home", name: "HomeBot", offline: true },
+    { id: "custom", hostId: "remote-a", hostLabel: "Server", name: "ServerBot" },
+  ];
+  assert.deepEqual(mergeHostBots(peers, "self"), expected);
+  assert.deepEqual(mergeHostBots([...peers, self], "self"), [
+    { id: "primary", hostId: "self", hostLabel: "MacBook", name: "LocalBot" }, ...expected,
   ]);
-});
-
-test("mergeHostBots sorts remaining hosts by label when the current host is absent", async () => {
-  const { mergeHostBots } = await import("../server/aggregate.ts");
-  const bot = (name) => ({ id: name, name });
-  const merged = mergeHostBots([
-    { hostId: "z", hostLabel: "Zed", bots: [bot("zBot")] },
-    { hostId: "a", hostLabel: "Alpha", bots: [bot("aBot")] },
-  ], "self");
-  assert.deepEqual(merged.map((b) => b.name), ["aBot", "zBot"]);
-});
-
-test("mergeHostBots drops nothing from an empty host entry", async () => {
-  const { mergeHostBots } = await import("../server/aggregate.ts");
-  const merged = mergeHostBots([
-    { hostId: "self", hostLabel: "MacBook", bots: [{ id: "s1", name: "LocalBot" }] },
-    { hostId: "offline", hostLabel: "Home", bots: [] },
-  ], "self");
-  assert.deepEqual(merged.map((b) => b.name), ["LocalBot"]);
-});
-
-test("mergeHostBots preserves the offline flag on cached bots", async () => {
-  const { mergeHostBots } = await import("../server/aggregate.ts");
-  const merged = mergeHostBots([
-    { hostId: "self", hostLabel: "MacBook", bots: [{ id: "s1", name: "LocalBot" }] },
-    { hostId: "offline", hostLabel: "Home", bots: [{ id: "r1", name: "HomeBot", offline: true }] },
-  ], "self");
-  assert.deepEqual(merged.map((b) => [b.name, b.offline]), [["LocalBot", undefined], ["HomeBot", true]]);
 });

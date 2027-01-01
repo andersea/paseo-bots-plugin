@@ -1,21 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
+import { createLocalClient } from "../server/schedules.ts";
 
 const home = process.env.PASEO_HOME;
 assert.ok(home?.includes("/paseo-bot-event-smoke."), "Use the isolated event-task test home");
 const cli = (...args) => execFileSync("paseo", [...args, "--home", home], { encoding: "utf8" });
-const { listen } = JSON.parse(cli("daemon", "status", "--json"));
-assert.match(listen, /^127\.0\.0\.1:\d+$/);
-const client = createHostClient(listen, {
-  clientId: randomUUID(), clientType: "cli", reconnect: { enabled: false },
-  localCredential: async () => (await readFile(join(home, "local-credential"), "utf8")).trim(),
-});
+const client = await createLocalClient(home);
 const paseo = createPaseoApi(client);
 const call = async (input) => {
   const result = await client.invokePluginRpc("personal-assistants", "assistants", input);

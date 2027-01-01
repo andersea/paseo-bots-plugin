@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, symlink, writeFile } from "node:fs/promises";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -10,8 +10,7 @@ import { createMailOperations } from "../server/mail-operations.ts";
 import { createMailSend } from "../server/mail-send.ts";
 
 async function fixture(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "mail-files-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const connection = { id: randomUUID(), address: "demo@example.com", status: "ready", generation: "one",
     sendGeneration: "one", reviewExemptions: [{ botId: "bot", actions: ["sendChat"] }],
     folders: [{ id: "INBOX", inbox: true }], secret: { imap: {}, smtp: { host: "localhost", port: 465 } } };
@@ -76,6 +75,27 @@ test("attachment review cannot be exempted and SMTP uses the reviewed copy after
   await resumed.resolve(...select, false);
 });
 
+test("a delayed SMTP retry returns to review if its exemption was revoked", async t => {
+  const { root, connections, connection, signal } = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const sendMail = t.mock.fn(async () => { throw Object.assign(Error("Try later"), { responseCode: 451 }); });
+  t.mock.method(nodemailer, "createTransport", () => ({ sendMail, close() {}, set() {} }));
+  const sender = createMailSend(root, connections, async () => true, signal);
+  const proposal = { recipients: ["test@example.com"], reviewAgentId: "chat", defaultMailboxId: connection.id };
+  const { operationId } = await sender.prepare("bot", { kind: "chat", agentId: "chat" }, proposal, { subject: "Retry", bodyText: "Test" });
+  const delivery = () => sender.get("bot", "chat", operationId);
+  assert.equal(await sender.tick(), 4_000);
+  assert.equal((await delivery()).status, "queued");
+  connection.reviewExemptions = [];
+  await sender.tick();
+  assert.equal((await delivery()).status, "queued");
+  t.mock.timers.tick(4_000);
+  await sender.tick();
+  assert.equal((await delivery()).status, "awaiting_confirmation");
+  assert.equal((await delivery()).errorCode, "MAIL_EXEMPTION_CHANGED");
+  assert.equal(sendMail.mock.callCount(), 1);
+});
+
 test("workspace files reject traversal, links and oversized reads", async (t) => {
   const { root } = await fixture(t);
   const { workspaceAttachment, saveAttachment } = await import("../server/mail-attachments.ts");
@@ -127,13 +147,21 @@ test("Graph size limits leave the sender editable and expired, cancelled and cor
 
 test("restart removes abandoned copies without losing a pending draft", async (t) => {
   const { root, connections, signal } = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const draft = await createMailSend(root, connections, async () => true, signal).prepare("bot", { kind: "chat", agentId: "chat" }, {
+    reviewAgentId: "chat", recipients: ["team@example.com"], attachments: [{ name: "file", source: "workspace", content: Buffer.of(1) }],
+  }, { subject: "Review", bodyText: "" });
+  const pending = join(root, "mail", "outbox", draft.operationId);
   const orphan = join(root, "mail", "outbox", randomUUID());
-  const { mkdir } = await import("node:fs/promises");
-  await mkdir(join(root, "mail", "outbox"), { recursive: true });
   await writeFile(orphan, "unused");
   const sender = createMailSend(root, connections, async () => true, signal);
-  await sender.tick();
+  const week = 7 * 86_400_000;
+  assert.equal(await sender.tick(), week);
+  assert.deepEqual(await readFile(pending), Buffer.of(1));
   await assert.rejects(readFile(orphan), { code: "ENOENT" });
+  t.mock.timers.tick(week);
+  await sender.tick();
+  await assert.rejects(readFile(pending), { code: "ENOENT" });
 });
 
 test("IMAP transfer encoding preserves bytes and rejects truncated MIME sections", async (t) => {
