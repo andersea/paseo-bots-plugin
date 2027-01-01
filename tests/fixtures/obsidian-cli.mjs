@@ -1,15 +1,14 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tempDir } from "./temp-dir.mjs";
+import { writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 
 export async function mockObsidianCli(t) {
-  const dir = await mkdtemp(join(tmpdir(), "demo-cli-"));
+  const dir = await tempDir(t);
   await writeFile(join(dir, "notes.json"), JSON.stringify({ "Example.md": "Example text", ".hidden.md": "Example text" }));
   const original = process.env.PATH;
   process.env.PATH = dir + delimiter + original;
-  t.after(async () => {
+  t.after(() => {
     process.env.PATH = original;
-    await rm(dir, { recursive: true, force: true });
   });
   const install = (mode = "") => writeFile(join(dir, "obsidian"), `#!/usr/bin/env node
 const fs = require("node:fs");

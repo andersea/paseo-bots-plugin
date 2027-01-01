@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { nodemailer, SocksClient } from "#server-dependencies";
+import { mailSdk, SocksClient } from "#server-dependencies";
 import { address, defaultMailExemptions, type MailReviewAction, mailPresets, microsoft, type MailCapability, type MailGrant, type MailChange, type MailConnection, type MailDevice, type MailEndpoint, type MailProvider } from "../shared/mail.ts";
 import { createKeyedSerialQueue, createSerialQueue } from "./serial-queue.ts";
 import { readJson, writeJson } from "./json-file.ts";
-import { GraphError, graphDevice, graphFolders, graphIdentity, graphRequest, graphRoot, graphToken, microsoftClientId, oauth, type GraphToken } from "./mail-graph.ts";
+import { graphDevice, graphFolders, graphIdentity, graphRequest, graphRoot, graphToken, microsoftClientId, oauth, type GraphToken } from "./mail-graph.ts";
 import { imapAuthFailed, imapFolders, withImap } from "./mail-imap.ts";
 import type { createMailPool } from "./mail-pool.ts";
 import { mailProxy } from "./mail-proxy.ts";
@@ -20,7 +20,7 @@ type Session = {
 
 export function mailTransport(endpoint: MailEndpoint) {
   const proxy = mailProxy(endpoint);
-  const transport = nodemailer.createTransport({
+  const transport = mailSdk().nodemailer.createTransport({
     host: endpoint.host, port: endpoint.port, secure: endpoint.tls === "implicit", requireTLS: endpoint.tls === "starttls",
     proxy,
     auth: { user: endpoint.user, pass: endpoint.password }, tls: { rejectUnauthorized: true },

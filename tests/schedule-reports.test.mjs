@@ -1,7 +1,5 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { appendScheduleReport, createScheduleReportStore, readScheduleReportText, restoreScheduleTimeline } from "../server/schedule-reports.ts";
 
@@ -68,8 +66,7 @@ test("recovers the original run without using a later turn", async () => {
 });
 
 test("saved reports survive a new plugin instance and only missing timeline rows are restored", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "paseo-schedule-reports-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const botId = "primary";
   const reports = [
     { id: "schedule:first", agentId: "chat", at: "2026-11-30T01:00:00Z", data: { name: "周报", state: "completed", text: "First report" } },
@@ -90,6 +87,14 @@ test("saved reports survive a new plugin instance and only missing timeline rows
     },
     async append(item) { current.push({ item }); },
   };
+  const startCursor = { seq: 10, epoch: "current" };
+  for (const reset of [true, false]) {
+    let reads = 0;
+    await assert.rejects(restoreScheduleTimeline({ timeline: { ...timeline, refetch: async () => ({
+      entries: [], startCursor, hasOlder: ++reads < 3, reset: reads > 1 && reset,
+    }) } }, saved), /timeline changed/i);
+    assert.deepEqual(current, []);
+  }
   await restoreScheduleTimeline({ timeline }, saved);
   await restoreScheduleTimeline({ timeline }, saved);
   assert.deepEqual(current, [{

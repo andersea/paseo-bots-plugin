@@ -7,7 +7,7 @@ import { openExternalUrl } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { Image, Linking, Modal as NativeModal, Platform, Pressable, View } from "react-native";
 import { address, endpoint, mailFilters, mailOperators, mailPresets, mailProvider, mailRule, microsoft, providerForAddress,
-  defaultMailExemptions, mailReviewAction, type MailReviewAction, type mailResponse, type MailChange, type MailConnection, type MailDevice, type MailFilters, type MailProvider, type MailRule, type MailStatus, type MailTrigger } from "../shared/mail";
+  defaultMailExemptions, mailReviewAction, type MailReviewAction, type mailResponse, type MailBot, type MailChange, type MailConnection, type MailUsage, type MailDevice, type MailFilters, type MailProvider, type MailRule, type MailStatus, type MailTrigger } from "../shared/mail";
 import { SelectField } from "./rnr/select";
 import { SelectPopup } from "./select-popup";
 import type { AssistantData } from "./data";
@@ -766,8 +766,6 @@ function MailProviderIcon({ theme, provider, size = 18, tile }: { theme: Theme; 
   </View>;
 }
 
-type MailBot = { id: string; name: string };
-type MailUsage = { connectionId: string; botId: string; name: string };
 const exemptionLabel = {
   markRead: "mailExemptMarkRead", bulkMarkRead: "mailBulkRead", trash: "mailGrantTrash",
   sendChat: "mailExemptSendChat", sendSchedule: "mailExemptSendSchedule", sendEvent: "mailExemptSendEvent",

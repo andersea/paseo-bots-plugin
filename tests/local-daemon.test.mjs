@@ -1,7 +1,8 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import os, { networkInterfaces, tmpdir } from "node:os";
+import os, { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isOwnAddress, localDaemon } from "../server/schedules.ts";
@@ -33,8 +34,7 @@ test("daemon discovery compares equivalent spellings of local IPv6 addresses", (
 });
 
 test("daemon discovery runs the Windows Paseo shim and forwards the home path", async (t) => {
-  const bin = await mkdtemp(join(tmpdir(), "paseo-cli-"));
-  t.after(() => rm(bin, { recursive: true, force: true }));
+  const bin = await tempDir(t);
 
   const home = "Bot Home & QA";
   const status = JSON.stringify({ listen: "192.0.2.1:1234" });

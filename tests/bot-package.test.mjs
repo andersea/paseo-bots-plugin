@@ -1,7 +1,7 @@
+import { tempDir } from "./fixtures/temp-dir.mjs";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, copyFile, mkdir, readFile, readdir, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { unzipSync, zipSync } from "fflate";
@@ -18,13 +18,12 @@ import { reviewRpc } from "../shared/bots.ts";
 const agent = { provider: "future-provider", model: "oak", modeId: "read" };
 const scope = ["primary", "host-chat"];
 async function setup(t) {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-package-")));
+  const dir = await tempDir(t);
   const password = process.env.PASEO_BOT_TRANSFER_PASSWORD;
   delete process.env.PASEO_BOT_TRANSFER_PASSWORD;
-  t.after(async () => {
+  t.after(() => {
     if (password === undefined) delete process.env.PASEO_BOT_TRANSFER_PASSWORD;
     else process.env.PASEO_BOT_TRANSFER_PASSWORD = password;
-    await rm(dir, { recursive: true, force: true });
   });
   async function host(name) {
     const root = join(dir, name);

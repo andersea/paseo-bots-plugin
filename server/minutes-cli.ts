@@ -9,10 +9,8 @@ import { z } from "zod";
 import { UnconfirmedStop, type MeetingDriver, type MeetingSegment } from "./meetings.ts";
 import { processedTranscript } from "./minutes-processed.ts";
 import { bindOriginal } from "./minutes-original.ts";
-import { defaultMinutesLanguage } from "../shared/minutes-language.ts";
-import type { ConnectProvider } from "./connect-provider.ts";
+import type { createMinutesCli } from "./minutes-provider.ts";
 
-export const bundledMinutes = "/Applications/Minutes.app/Contents/MacOS/minutes";
 const execute = promisify(execFile);
 const statusSchema = z.object({ active: z.boolean(), line_count: z.int().nonnegative(), pid: z.int().positive().nullable(),
   session_id: z.string().min(1).optional(), source: z.enum(["standalone", "recording-sidecar"]).optional(),
@@ -71,53 +69,13 @@ export function isPhysicalInput(name: string, profile: unknown, requireDefault =
     /^coreaudio_device_type_(builtin|usb|bluetooth|bluetoothle|thunderbolt)$/u.test(devices[0].coreaudio_device_transport ?? "");
 }
 
-export function createMinutesCli({ replay, onDisconnect }: { replay?: string; onDisconnect(): Promise<void> }) {
-  const simulated = Boolean(replay && isAbsolute(replay) && replay !== bundledMinutes);
-  const executable = simulated ? replay! : bundledMinutes;
-  async function command(args: string[], signal?: AbortSignal, env = process.env) {
-    const { stdout } = await execute(executable, args, { timeout: 2500, maxBuffer: 1024 * 1024, signal, env });
-    return stdout;
-  }
+export function createMinutesDriver({ command, simulated, executable, root, configPath }: ReturnType<typeof createMinutesCli>): MeetingDriver {
   async function json(args: string[]) {
     return JSON.parse(await command(args)) as unknown;
   }
-  async function version(signal?: AbortSignal) {
-    const [output, transcript, events] = await Promise.all([
-      command(["--version"], signal), command(["transcript", "--help"], signal), command(["events", "--help"], signal),
-    ]);
-    if (!/^minutes \d+\.\d+\.\d+/m.test(output) || !transcript.includes("--status") || !events.includes("--since-seq")) {
-      throw new Error("unsupported");
-    }
-    return output.split(/\r?\n/u, 1)[0]!;
-  }
-
-  const provider: ConnectProvider = {
-    async inspect(_app, { signal }) {
-      if (!simulated && process.platform !== "darwin") return "platform_unsupported";
-      try {
-        await access(executable, constants.X_OK);
-        await version(signal);
-        return "ready";
-      } catch {
-        return "install_required";
-      }
-    },
-    async authorize(_app, { signal, commit }) {
-      await commit({ kind: "minutes", account: await version(signal), language: defaultMinutesLanguage });
-    },
-    async tools() { return []; },
-    async read() { throw new Error("CONNECT_TOOL_DENIED"); },
-    async dispose() { await onDisconnect(); },
-  };
-
   const status = async () => statusSchema.parse(await json(["transcript", "--status", "--format", "json"]));
   const capture = async () => captureStatus.parse(await json(["status"]));
   const sessions = new Set<string>();
-  const data = process.env.MINUTES_DATA_DIR;
-  const root = simulated ? process.env.PASEO_BOTS_MINUTES_REPLAY_DIR! :
-    data && isAbsolute(data) ? data : join(homedir(), ".minutes");
-  const configPath = simulated ? join(root, "fixture.toml") : process.env.MINUTES_CONFIG_PATH ||
-    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "minutes/config.toml");
   async function settings() {
     const config = parse(await optionalFile(configPath) ?? "");
     const model = z.object({ model: z.string().regex(/^[a-zA-Z0-9._-]+$/u).optional() }).parse(config.transcription ?? {}).model;
@@ -194,7 +152,7 @@ export function createMinutesCli({ replay, onDisconnect }: { replay?: string; on
     return { device, system, backend, input: name, before, cursor: await initialCursor(root) };
   }
 
-  const driver: MeetingDriver = {
+  return {
     simulated, check, model: async () => (await settings()).model,
     async start(environment, id, language, title) {
       const online = environment === "online";
@@ -380,5 +338,4 @@ export function createMinutesCli({ replay, onDisconnect }: { replay?: string; on
       throw new Error("binding");
     },
   };
-  return { provider, driver };
 }

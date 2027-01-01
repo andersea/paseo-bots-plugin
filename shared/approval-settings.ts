@@ -8,6 +8,8 @@ export const approvalSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    meetings: z.boolean().default(true),
+    chatMail: z.boolean().default(true),
     approveTaskChanges: z.boolean().default(true),
     approveMcpChanges: z.boolean().default(true),
     autoExtractMemories: z.boolean().default(true),

@@ -6,50 +6,26 @@ import { obsidianConnectionIssue } from "./obsidian.ts";
 export const feishuScopePolicyMessage = "The requested scope is blocked by data security policy. Please check your data security settings. Access denied due to platform policy. If you have questions, contact customer support for help.";
 
 export const connectApps = {
-  minutes: { provider: "minutes", name: "Minutes", icon: "minutes", description: "connectMinutesDescription" },
-  composio: {
-    provider: "composio", name: "Composio", icon: "composio", description: "connectComposioDescription",
-  },
-  obsidian: {
-    provider: "obsidian", name: "Obsidian", icon: "obsidian", description: "connectObsidianDescription",
-    readTools: ["search_obsidian_notes", "read_obsidian_note"],
-  },
-  notion: {
-    provider: "remote-mcp", name: "Notion", icon: "notion", description: "connectNotionDescription",
-    endpoint: "https://mcp.notion.com/mcp",
-    oauth: { origins: ["https://mcp.notion.com"], scopes: ["default"] },
-    identityTool: "notion-get-self",
-  },
+  minutes: { name: "Minutes", icon: "minutes", description: "connectMinutesDescription" },
+  composio: { name: "Composio", icon: "composio", description: "connectComposioDescription" },
+  obsidian: { name: "Obsidian", icon: "obsidian", description: "connectObsidianDescription" },
   "feishu-docs": {
-    provider: "lark-cli", name: "Feishu Docs", icon: "feishu-docs", description: "connectFeishuDescription",
+    name: "Feishu Docs", icon: "feishu-docs", description: "connectFeishuDescription",
     installUrl: "https://github.com/larksuite/cli/blob/main/README.zh.md#安装与快速开始",
-    readTools: ["search_feishu_documents", "read_feishu_document"],
   },
-  "apple-apps": {
-    provider: "apple-apps", name: "Apple apps", icon: "apple-apps", description: "connectAppleDescription",
-    readTools: [
-      "list-emails", "read-email", "search-emails", "list-folders", "list-calendars", "list-events",
-      "list-contacts", "search-contacts", "read-contact", "list-contact-accounts", "list-contact-groups",
-      "list-reminder-lists", "list-reminders", "search-reminders", "list-note-folders", "list-notes", "read-note",
-      "search-notes", "list-chats", "read-messages", "list-safari-tabs", "get-current-safari-url",
-    ],
-  },
-} as const satisfies Record<string, {
-  name: string; icon: string; description: string; readTools?: readonly string[];
-} & ({ provider: "remote-mcp"; endpoint: string; identityTool?: string; oauth: { origins: readonly string[]; scopes: readonly string[] } } |
-  { provider: "lark-cli"; installUrl: string } | { provider: "apple-apps" | "obsidian" | "composio" | "minutes" })>;
+  "apple-apps": { name: "Apple apps", icon: "apple-apps", description: "connectAppleDescription" },
+} as const;
 
-export const connectAppIds = Object.keys(connectApps).filter((id): id is keyof typeof connectApps => Object.hasOwn(connectApps, id));
-export const connectApp = z.enum(connectAppIds);
-export type ConnectApp = z.infer<typeof connectApp>;
-export type ConnectDefinition = (typeof connectApps)[ConnectApp];
+export type ConnectApp = keyof typeof connectApps;
+const appIds = Object.keys(connectApps) as ConnectApp[];
+export const connectSettingsApps = appIds.filter(id => id !== "minutes");
+// Historical cards retain their original ID and read-only resume instructions.
+export const connectApp = z.enum([...appIds, "notion"]);
+export const currentConnectApp = (id: z.infer<typeof connectApp>) => id === "notion" ? "composio" : id;
 export const connectLocale = z.enum(["en", "zh"]);
 export type ConnectLocale = z.infer<typeof connectLocale>;
 
 const waiting = z.object({ kind: z.literal("waiting"), url: z.url(), saved: z.boolean().optional() });
-export const connectSettingsApps = connectAppIds.filter((id) => id !== "notion" && id !== "minutes");
-export const currentConnectApp = (id: ConnectApp) => id === "notion" ? "composio" : id;
-
 const errors = ["timed_out", "reauthorize", "cancelled", "failed", "permission", "proxy_failed"] as const;
 export const connectState = z.discriminatedUnion("kind", [
   z.object({ kind: z.enum(["connect", "install_required", "platform_unsupported", "starting", ...errors]), saved: z.boolean().optional(),

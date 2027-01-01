@@ -1,3 +1,4 @@
+import { paseoTool } from "../shared/paseo-tool.ts";
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import { memUpsertInput, type BotAgentConfig } from "../shared/bots.ts";
@@ -7,7 +8,6 @@ import type { createMemoryStore } from "./memory.ts";
 export const EXTRACTOR_METADATA_KEY = "personal-assistants.memory-extractor";
 
 const EXPLICIT_BOT_TOOL_RE = /^bot_(?:mem_upsert|mem_forget|import|import_file|export|create)$/;
-const PASEO_TOOL_PREFIX_RE = /^(?:paseo[._]|mcp__paseo__)/;
 
 const TRIVIAL_ACK_RE = /^(ok|okay|好的|好|收到|谢谢|感谢|嗯|嗯嗯|行|可以|明白|没问题|thanks|thank you|got it)[。！!.\s]*$/i;
 
@@ -62,10 +62,12 @@ export async function extractTurnMemories(input: {
   if (!turnEntries.length) return false;
 
   const skipExtraction = turnEntries.some((entry) => {
-    const item = entry.item as { type?: string; name?: string; mcp?: { server: string; tool: string } };
+    const item = entry.item as { type?: string; name?: string; mcp?: { server: string; tool: string };
+      detail?: { input?: { op?: unknown } }; input?: { op?: unknown } };
     if (item.type !== "tool_call" && item.type !== "tool_use") return false;
-    if (item.mcp) return item.mcp.server === "paseo" && EXPLICIT_BOT_TOOL_RE.test(item.mcp.tool);
-    return typeof item.name === "string" && EXPLICIT_BOT_TOOL_RE.test(item.name.replace(PASEO_TOOL_PREFIX_RE, ""));
+    const name = paseoTool(item);
+    const op = name === "bot_action" ? (item.detail?.input ?? item.input)?.op : name;
+    return typeof op === "string" && EXPLICIT_BOT_TOOL_RE.test(op);
   });
   if (skipExtraction) return false;
 

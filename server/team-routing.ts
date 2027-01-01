@@ -100,25 +100,25 @@ export function dispatch(d: Discussion, items: { member: string; task: string; r
 }
 export function decide(d: Discussion, post?: Post) {
   if (d.closed || d.paused) return;
-  const questions = Object.values(d.questions);
+  const questions = new Set(Object.values(d.questions));
   const batches = new Map<number, boolean>();
-  const keys: string[] = [];
+  const keys = new Set<string>();
   for (const t of d.tasks) {
-    batches.set(t.batch, batches.get(t.batch) !== false && t.state === "complete" && !questions.includes(t.id));
+    batches.set(t.batch, batches.get(t.batch) !== false && t.state === "complete" && !questions.has(t.id));
     if (!["working", "complete", "stopped"].includes(t.state))
-      keys.push(t.batch + ":" + t.id + ":" + t.state + ":" + t.revision);
+      keys.add(t.batch + ":" + t.id + ":" + t.state + ":" + t.revision);
   }
-  for (const [batch, complete] of batches) if (complete) keys.push(batch + ":summary");
-  if (!keys.length && !d.wakes.length) return;
+  for (const [batch, complete] of batches) if (complete) keys.add(batch + ":summary");
+  if (!keys.size && !d.wakes.length) return;
   const known = new Set<string>();
   for (const wake of d.wakes) {
     if (wake.state === "pending") {
-      wake.keys = wake.keys.filter(key => keys.includes(key));
+      wake.keys = wake.keys.filter(key => keys.has(key));
       if (!wake.keys.length) wake.state = "stopped";
     }
     for (const key of wake.keys) known.add(key);
   }
-  const fresh = keys.filter(key => !known.has(key));
+  const fresh = [...keys].filter(key => !known.has(key));
   if (!fresh.length) return;
   const pending = d.wakes.find(w => w.state === "pending");
   if (pending) pending.keys.push(...fresh);
@@ -239,9 +239,8 @@ export function stop(d: Discussion) {
   d.approvals = {};
 }
 
-export function reconcile(d: Discussion, id: string, receipt: "queued" | "missing" | "finished", turn?: string) {
-  const q = [...d.queue, ...d.wakes].find((x) => x.id === id);
-  if (!q || q.state === "done" || q.state === "stopped" || d.paused) return;
+export function reconcile(d: Discussion, q: Delivery | Wake, receipt: "queued" | "missing" | "finished", turn?: string) {
+  if (q.state === "done" || q.state === "stopped" || d.paused) return;
   if (receipt !== "missing" && q.state === "unknown" && "to" in q) {
     const task = d.tasks.find((t) => t.id === q.taskId);
     if (
@@ -278,7 +277,7 @@ export function finishDelivery(d: Discussion, id: string, turn: string, receipts
       ? d.wakes.find((w) => receipts.includes(w.id))
       : d.queue.find((q) => d.children[q.to] === id && receipts.includes(q.id));
   if (!row || row.state === "stopped" || row.state === "done" || row.state === "pending") return;
-  if (row.state === "unknown") reconcile(d, row.id, "queued");
+  if (row.state === "unknown") reconcile(d, row, "queued");
   row.turn = turn;
   row.state = "done";
   return row;

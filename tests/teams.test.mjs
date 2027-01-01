@@ -1,8 +1,23 @@
-import { unavailable, permission } from "../server/team-routing.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { discussion, dispatch, publish, stop, decide } from "../server/team-routing.ts";
-import { validateTeam } from "../shared/teams.ts";
+import { join } from "node:path";
+import { readJson, writeJson } from "../server/json-file.ts";
+import {
+  decide,
+  discussion,
+  dispatch,
+  finishDelivery,
+  historyOffset,
+  pendingRows,
+  permission,
+  publish,
+  reconcile,
+  stop,
+  unavailable,
+} from "../server/team-routing.ts";
+import { installTeams } from "../server/teams.ts";
+import { TEAM_ROW, validateTeam } from "../shared/teams.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 const members = ["a", "b", "c"].map((id) => ({ id, name: id, color: "#83CBAC", portrait: "square" }));
 const draft = { name: " Test ", members: ["a", "b"], instructions: " Check " };
@@ -19,12 +34,7 @@ test("Team profile validates the full local roster and whitespace", () => {
     assert.throws(() => validateTeam({ ...draft, ...change }, members));
 });
 test("a linked host lists and restores a Team on its owner without changing local Teams", async (t) => {
-  const { installTeams } = await import("../server/teams.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "team-hosts-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const handlers = new Map();
   for (const host of ["home", "office"]) {
     installTeams({ handle(contract, fn) {
@@ -82,6 +92,7 @@ test("question is separate from delivery, only the target may answer", () => {
   const q = send("a", "ask", { target: "b" });
   assert.throws(() => send("c", "reply", { reference: q.id }));
   send("b", "reply", { reference: q.id });
+  assert.equal(d.queue.some(x => x.to === "b" && x.from === "a" && x.state === "pending"), false);
   assert.equal(d.tasks[0].state, "working");
   assert.equal(d.wakes.length, 0);
   assert.throws(() => send("b", "reply", { reference: q.id }));
@@ -106,26 +117,13 @@ test("handoff preserves the task, the fourth request pauses and stop freezes lat
   assert.throws(() => send("c", "complete"));
   assert.equal(d.queue.filter((x) => x.state === "pending").length, 0);
 });
-test("an early answer cancels the queued question before another turn starts", () => {
-  const { d, send } = setup();
-  const question = send("a", "ask", { target: "b" });
-  send("b", "reply", { reference: question.id });
-  assert.equal(d.queue.filter((x) => x.to === "b" && x.from === "a" && x.state === "pending").length, 0);
-});
 test("a summary is a separate native turn boundary with no duplicate member body", () => {
   const { d, send } = setup();
   for (const id of ["a", "b", "c"]) send(id, "complete");
   assert.ok(d.posts.every((p) => !p.wake));
   assert.equal(d.wakes[0].keys[0], "1:summary");
 });
-test("repeated tool calls in one turn deliver a single question", () => {
-  const { d, send } = setup();
-  const q = send("a", "ask", { target: "b" });
-  assert.equal(send("a", "ask", { target: "b" }).id, q.id);
-  assert.equal(d.posts.length, 1);
-});
 test("removal during a pending question returns the task and cancels the delivery", async () => {
-  const { unavailable } = await import("../server/team-routing.ts");
   const { d, send } = setup();
   send("a", "ask", { target: "b" });
   unavailable(d, "b");
@@ -144,14 +142,8 @@ test("stopped sessions ignore turn callbacks and new work cannot revive a stoppe
   assert.equal(d.queue.filter((q) => q.state === "pending").length, 1);
 });
 test("separate native tabs get the current Team prompt exactly once for any provider", async (t) => {
-  const { installTeams } = await import("../server/teams.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "teams-"));
+  const root = await tempDir(t);
   const life = new AbortController();
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { writeJson } = await import("../server/json-file.ts");
   const sessions = [discussion("first", "one"), discussion("first", "two"), discussion("second", "other")];
   const teams = [
     { ...draft, id: "first", workspace: "w", instructions: "Red team", version: 1 },
@@ -187,14 +179,45 @@ test("separate native tabs get the current Team prompt exactly once for any prov
     );
   }
 });
+test("Team recovery batches receipt checks and restores only missing timeline rows", async t => {
+  const root = await tempDir(t);
+  const file = join(root, "teams.json");
+  const d = discussion("team", "main");
+  d.posts.push({ id: "first", at: 1 }, { id: "second", at: 2 });
+  d.wakes = ["queued", "later", "earlier", "missing"].map(id => ({ id, state: "sending", keys: [id] }));
+  await writeJson(file, { teams: [{ ...draft, id: "team" }], sessions: [d], drafts: [] });
+  const api = installTeams({ handle() {} }, { root: Promise.resolve(root), list: async () => members, signal: t.signal });
+  const pages = [], appended = [];
+  const chat = {
+    refresh: async () => ({ agent: { cwd: join(root, "bots", "teams", "team") } }),
+    queue: { list: async () => ({ items: [{ id: "queued" }] }) },
+    timeline: { async append(item) { appended.push(item.id); }, async refetch({ direction }) {
+      pages.push(direction);
+      if (pages.length === 2) return { error: "older page temporarily unavailable" };
+      return direction === "tail"
+        ? { entries: [{ turnId: "two", item: { type: "user_message", clientMessageId: "later" } }],
+            hasOlder: true, startCursor: { seq: 3, epoch: "current" } }
+        : { entries: [{ turnId: "one", item: { type: "tool_call", callId: "paseo-agent-message:earlier" } },
+            { item: { type: "plugin", kind: TEAM_ROW, id: "first" } }] };
+    } },
+  };
+  const recover = () => api.recover({ agents: { ref: () => chat } });
+  const states = async () => (await readJson(file)).sessions[0].wakes.map(w => w.state);
+  await recover();
+  assert.deepEqual(await states(), ["accepted", "done", "sending", "sending"]);
+  await recover();
+  assert.deepEqual(await states(), ["accepted", "done", "done", "unknown"]);
+  assert.deepEqual(appended, ["main", "second"]);
+  assert.deepEqual(pages, ["tail", "before", "tail", "before", "tail", "before"]);
+});
+
 test("restart preserves queued work, isolates missing receipts and never infers success from a turn ending", async () => {
-  const { reconcile } = await import("../server/team-routing.ts");
   const { d } = setup();
   const [a, b, c] = d.queue;
   a.state = b.state = c.state = "sending";
-  reconcile(d, a.id, "queued");
-  reconcile(d, b.id, "missing");
-  reconcile(d, c.id, "finished");
+  reconcile(d, a, "queued");
+  reconcile(d, b, "missing");
+  reconcile(d, c, "finished");
   assert.deepEqual(
     d.queue.map((q) => q.state),
     ["accepted", "unknown", "done"],
@@ -207,12 +230,7 @@ test("restart preserves queued work, isolates missing receipts and never infers 
   assert.equal(d.wakes[0].keys.length, 2);
 });
 test("draft confirmation checks origin, version and member availability, and retries return one team", async (t) => {
-  const { installTeams } = await import("../server/teams.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "teams-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   let rpc,
     allowed = true,
     roster = members;
@@ -249,7 +267,6 @@ test("draft confirmation checks origin, version and member availability, and ret
   assert.equal((await rpc({ op: "list" })).teams.length, 1);
 });
 test("missing respondent never invalidates the asking member's own session", async () => {
-  const { unavailable } = await import("../server/team-routing.ts");
   const { d, send } = setup();
   send("a", "ask", { target: "b" });
   unavailable(d, "b", "lost");
@@ -257,7 +274,6 @@ test("missing respondent never invalidates the asking member's own session", asy
   assert.equal(d.tasks[1].state, "lost");
 });
 test("native user input cannot consume an accepted delivery or unknown receipt", async () => {
-  const { finishDelivery } = await import("../server/team-routing.ts");
   const { d } = setup(),
     q = d.queue[0];
   q.state = "accepted";
@@ -285,15 +301,14 @@ test("independent pending permissions remain visible until each resolution", () 
   assert.deepEqual(d.approvals, {});
 });
 test("a reconciled receipt clears uncertainty and retires obsolete pending decisions", async () => {
-  const { reconcile } = await import("../server/team-routing.ts");
   const { d } = setup();
   const q = d.queue[0];
   q.state = "sending";
-  reconcile(d, q.id, "missing");
-  reconcile(d, q.id, "queued");
+  reconcile(d, q, "missing");
+  reconcile(d, q, "queued");
   assert.equal(d.tasks[0].state, "working");
   assert.equal(d.wakes.filter((w) => w.state === "pending").length, 0);
-  reconcile(d, q.id, "finished", "turn");
+  reconcile(d, q, "finished", "turn");
   assert.equal(d.tasks[0].state, "decision");
 });
 test("an interrupted turn followed by archival requires explicit reconstruction", () => {
@@ -336,7 +351,6 @@ test("only the first public message replaces the matching member's pending bubbl
 });
 
 test("member rows stay outside a running main turn and are appended just once in dispatch order", async () => {
-  const { pendingRows } = await import("../server/team-routing.ts");
   const { d, send } = setup();
   d.turns.main = "dispatch";
   assert.deepEqual(pendingRows(d), []);
@@ -351,12 +365,7 @@ test("member rows stay outside a running main turn and are appended just once in
 });
 
 test("Team settings validate provider choices before saving and keep them out of agent proposals", async t => {
-  const { installTeams } = await import("../server/teams.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "team-model-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   let rpc;
   const api = installTeams({ handle(route, handler) {
     rpc = (input, paseo) => handler(route.input.parse(input), { paseo });
@@ -377,13 +386,7 @@ test("Team settings validate provider choices before saving and keep them out of
 });
 
 test("Team history is incremental, scoped to the receiving agent and committed only on success", async t => {
-  const { installTeams } = await import("../server/teams.ts");
-  const { writeJson } = await import("../server/json-file.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "team-history-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const team = { ...draft, id: "team", workspace: "w", version: 1, memoryEnabled: false };
   const d = discussion(team.id, "main");
   d.children = { a: "writer", b: "reader" };
@@ -459,7 +462,6 @@ test("Team history is incremental, scoped to the receiving agent and committed o
 });
 
 test("only active deliveries signal a handoff or a summary when there are no unread posts", async () => {
-  const { historyOffset } = await import("../server/team-routing.ts");
   const { d, send } = setup();
   d.children = { a: "writer", b: "reader" };
   d.queue[0].state = "accepted";
@@ -504,6 +506,7 @@ test("a repeated question is delivered once per target and a comment once per tu
   const ask = target => send("a", "ask", { target });
   const question = ask("b");
   assert.equal(ask("b").id, question.id);
+  assert.equal(d.posts.length, 1);
   assert.notEqual(ask("c").id, question.id);
   assert.equal(send("a", "comment").id, send("a", "comment").id);
   assert.equal(d.posts.length, 3);

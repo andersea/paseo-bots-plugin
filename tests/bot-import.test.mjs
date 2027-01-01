@@ -1,19 +1,48 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { chmod, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 import { createBotImports } from "../server/bot-import.ts";
 import { createReviews } from "../server/reviews.ts";
 import { createSkills } from "../server/skills.ts";
 import { createStore } from "../server/store.ts";
 import { assistantRpc, reviewRpc } from "../shared/bots.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 const link = "https://download.octop.cloud/octop/market/experts/demo/1.0.0/demo-1.0.0.zip";
 
 const scope = { botId: "source", agentId: "source-chat" };
+
+test("marketplace imports honor proxy exclusions and never retry a refused tunnel directly", async t => {
+  const requests = [];
+  const proxy = createServer().listen(0, "127.0.0.1");
+  proxy.on("connect", (req, socket) => {
+    requests.push(req.url);
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+  });
+  await once(proxy, "listening");
+  const env = process.env, previous = getGlobalDispatcher();
+  const direct = new MockAgent();
+  direct.disableNetConnect();
+  setGlobalDispatcher(direct);
+  t.after(async () => { process.env = env; setGlobalDispatcher(previous); proxy.close(); await direct.close(); });
+  process.env = { ...env, HTTPS_PROXY: "", https_proxy: "", HTTP_PROXY: "http://127.0.0.1:" + proxy.address().port,
+    http_proxy: "", NO_PROXY: "", no_proxy: "" };
+  const url = new URL(link);
+  const { archive } = await setup(t);
+  direct.get(url.origin).intercept({ path: url.pathname }).reply(200, archive);
+  const imports = createBotImports();
+  await assert.rejects(imports.stage(scope, link), { message: "BOT_IMPORT_PROXY_FAILED" });
+  process.env.NO_PROXY = url.hostname + ":443";
+  const { importRef } = await imports.stage(scope, link);
+  await imports.release(importRef);
+  assert.deepEqual(requests, ["download.octop.cloud:443"]);
+});
 
 async function importBot(store, url, request) {
   const imports = createBotImports({ request });
@@ -30,10 +59,8 @@ async function importBot(store, url, request) {
   }
 }
 
-
 async function setup(t, extra = {}, folder = "") {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-bot-import-test-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const data = join(root, "data");
   const store = createStore(data, false);
   const source = join(root, "source");
@@ -77,7 +104,7 @@ test("rejects unsupported or invalid links before fetching or saving", async (t)
 
 for (const folder of ["", "demo"]) {
   test(`imports the profile and private Skill tree from ${folder ? "a wrapped" : "a root"} package`, async (t) => {
-    const { data, store, archive } = await setup(t, {}, folder);
+    const { store, archive } = await setup(t, {}, folder);
     const bot = await importBot(store, link, (url, options) => {
       assert.equal(url.href, link);
       assert.equal(options.redirect, "error");
@@ -168,8 +195,7 @@ const comparison = { skillId: "skill-comparison", versionId: "comparison-v7", sl
 const listing = { name: " Research Desk ", description: "Research role\n\n", skills: [brief, comparison] };
 
 async function skillZip(t, files, zipMode = "-qr") {
-  const root = await mkdtemp(join(tmpdir(), "paseo-openbot-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = join(root, "source");
   for (const [path, content] of Object.entries(files)) {
     const target = join(source, path);
@@ -268,42 +294,28 @@ test("OpenBot rejects unsafe references, redirects, damaged skills, and rolls ba
   assert.deepEqual(await readdir(join(data, "bots")).catch(() => []), before);
 });
 
-test("OpenBot applies the compressed byte budget across listing and all skills", async (t) => {
+test("OpenBot enforces compressed, expanded and entry budgets across all skill ZIPs", async t => {
   const { store } = await setup(t);
-  const archive = await skillZip(t, {
-    "SKILL.md": "---\nname: Example\n---\n",
-    "resource.bin": Buffer.alloc(17 * 1024 * 1024),
-  }, "-qr0");
-  const { request, calls } = openBotRequest({
-    [listingPath]: Response.json(listing),
-    [skillPath("skill-brief", "brief-v7")]: new Response(archive),
-    [skillPath("skill-comparison", "comparison-v7")]: new Response(archive),
-  });
-  await assert.rejects(importBot(store, openBotLink, request), { message: "BOT_IMPORT_DOWNLOAD_FAILED" });
-  assert.equal(calls.length, 3);
-  assert.deepEqual(await store.list(), []);
-});
-
-test("OpenBot shares expanded byte and entry budgets across skill ZIPs", async (t) => {
-  const { store } = await setup(t);
-  const markdown = "---\nname: Example\n---\n";
-  const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, index) => [`files/${index}.txt`, ""]));
-  const resource = Buffer.alloc(33 * 1024 * 1024);
-  const blockSize = 8192;
-  for (let offset = 0; offset < resource.length; offset += blockSize * 16) {
-    resource.fill(randomBytes(blockSize), offset, offset + blockSize * 16);
-  }
-  for (const files of [entries, { "resource.bin": resource }]) {
-    const archive = await skillZip(t, { "SKILL.md": markdown, ...files });
+  async function reject(files, message, zipMode) {
+    const archive = await skillZip(t, { "SKILL.md": "---\nname: Example\n---\n", ...files }, zipMode);
     const { request, calls } = openBotRequest({
       [listingPath]: Response.json(listing),
       [skillPath("skill-brief", "brief-v7")]: new Response(archive),
       [skillPath("skill-comparison", "comparison-v7")]: new Response(archive),
     });
-    await assert.rejects(importBot(store, openBotLink, request), { message: "BOT_IMPORT_INVALID_PACKAGE" });
+    await assert.rejects(importBot(store, openBotLink, request), { message });
     assert.equal(calls.length, 3);
     assert.deepEqual(await store.list(), []);
   }
+  await reject({ "resource.bin": Buffer.alloc(17 * 1024 * 1024) }, "BOT_IMPORT_DOWNLOAD_FAILED", "-qr0");
+  const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, index) => [`files/${index}.txt`, ""]));
+  await reject(entries, "BOT_IMPORT_INVALID_PACKAGE");
+  const resource = Buffer.alloc(33 * 1024 * 1024);
+  const blockSize = 8192;
+  for (let offset = 0; offset < resource.length; offset += blockSize * 16) {
+    resource.fill(randomBytes(blockSize), offset, offset + blockSize * 16);
+  }
+  await reject({ "resource.bin": resource }, "BOT_IMPORT_INVALID_PACKAGE");
 });
 
 test("OpenBot staging exposes real Routines and restricts replacement, cancellation and copy to the originating chat", async (t) => {

@@ -1,4 +1,5 @@
-import { DaemonClient, createHostChannelTransport } from "#server-dependencies";
+import { daemonSdk } from "#server-dependencies";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { randomUUID } from "node:crypto";
 
 export const PLUGIN_ID = "personal-assistants";
@@ -28,6 +29,7 @@ export function invokeRemoteBotList(origin: DaemonClient, serverId: string, meth
 
 async function withRemoteHost<Result>(origin: DaemonClient, serverId: string, run: (remote: DaemonClient) => Promise<Result>): Promise<Result> {
   const scopeId = randomUUID();
+  const { DaemonClient, createHostChannelTransport } = daemonSdk();
   const routeId = await origin.openHostRoute(serverId, scopeId);
   const remote = new DaemonClient({
     url: "ws://routed-host/ws",

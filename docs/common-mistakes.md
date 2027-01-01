@@ -1,10 +1,58 @@
 # Common mistakes
 
+## Launching a test command through an unquoted interpreter path
+
+An executable path containing spaces is split in a Unix shebang. A worker with a restricted environment may also have no Node executable on its search path. Either case can make CLI discovery or a failure classification test exercise the wrong error. Use [the command fixture](../tests/fixtures/commands.mjs) to launch the same Node binary with a quoted path and forward arguments and signals. Run `node --test tests/connect-providers.test.mjs tests/doubao-worker.test.mjs tests/minutes.test.mjs` with Node installed under a directory containing a space.
+
+## Repeated reads and stale list snapshots
+
+Reading one shared file per owner repeats parsing and can combine different revisions in one response. Read once per request and group by owner. Keep private fields out of the response. Take the final Bot snapshot after asynchronous project discovery, before restoring chats. A snapshot taken earlier can restore a deleted chat binding. Check [mailbox usage](../tests/event-tasks.test.mjs) and [initialization](../tests/store.test.mjs). In a controlled host, remove a Bot while the first project list is pending, then release it. Both local and aggregate lists must omit the removed Bot.
+
+Apply the same rule to connection revisions and Team recovery. Check credentials and revision against the same saved record. Group pending IDs per chat, read each history page once per lookup and commit the batch against current state. Run [connection tests](../tests/connect.test.mjs) and [Team tests](../tests/teams.test.mjs) with queued, completed and missing IDs.
+
+## Treating a partial history as proof of non-delivery
+
+A reset, stale cursor, repeated page or failed request can hide an existing message. Stop at the broken boundary. Preserve receipts verified on newer pages and leave unresolved IDs for retry. Before appending a batch again, check stable row IDs. Run [schedule report tests](../tests/schedule-reports.test.mjs) and [Team recovery](../tests/teams.test.mjs). Interrupt an append after the host saves it and confirm that two restarts produce one copy.
+
+## Retaining idle queue keys
+
+Per-Bot and per-chat queues can outlive their owners. Resolve the key when submitting work, including through a previously saved runner. Release the key after the last operation settles, even on rejection. Queue two tasks through old and new runners, reject the first and verify FIFO order. Repeat with temporary object keys and check that garbage collection releases them after completion.
+
+## Removing a new draft after a successful rename
+
+A successful atomic rename already consumes the draft. Unconditional cleanup can delete the next writer's file. Serialize mutations by file and clean up failed writes only. To check, create a second draft immediately after a successful rename and verify that it survives the first save's return. An aborted save must leave the previous record intact.
+
+## Assuming every provider has the same catalog
+
+Check the host's capabilities when selecting models or requesting permission modes. Resolve aliases before loading controls. Distinguish a missing API or failed lookup from a successful empty result. Avoid repeating successful lookups within a selection. Keep explicitly requested settings subject to validation. Run [the catalog tests](../tests/agent-config.test.mjs) and [Agent scope tests](../tests/agent-scope.test.mjs) with custom providers and missing methods.
+
+## Using chat visibility as proof of ownership
+
+Foreground and background chats both require a verified owner and an active user turn for Bot transfers. Apply those checks to staging and using a marketplace reference as well as local packages. Keep imported instructions inert until the user reviews the draft. Run [Agent scope tests](../tests/agent-scope.test.mjs) and verify that an unattended heartbeat cannot stage an import.
+
+## Bypassing the terminal proxy in a download
+
+A direct fetch in a new service can silently ignore the daemon's proxy. Use [the shared HTTP transport](../server/http-proxy.ts) for remote requests. Keep destination and redirect checks in the service. Keep authenticated local daemon traffic separate. Test a rejecting proxy, an excluded destination and cancellation in [marketplace imports](../tests/bot-import.test.mjs) and [Connect](../tests/connect-providers.test.mjs).
+
+An isolated host can expose an owner socket without a credential file. Use the production local client in smoke tests. Keep daemon credentials off the proxy and reject remote endpoints. Verify both connection paths in [local daemon tests](../tests/local-daemon-proxy.test.mjs) and run [event receipts](../tests/paseo-event-results-smoke.mjs) on a socket host.
+
+## Accepting a tool outside the discovered operations
+
+An unknown tool name must never fall through to a valid search or write. Use the same operation names for discovery, preflight and execution. Keep Apple read limits and Composio approval checks at the adapter boundary. Verify rejected names both before connection and at dispatch with [provider tests](../tests/connect-providers.test.mjs) and [Obsidian tests](../tests/connect-obsidian.test.mjs).
+
+A shared entry point alone cannot identify a call. Check the session’s operations, parse the selected input, verify the caller and evaluate current settings before executing. In timeline cards and memory extraction, check the MCP server and routed operation, while accepting historical direct calls. Never approve an action from its description. Verify foreign names, disabled features, old receipts and invalid inputs in [scope](../tests/agent-scope.test.mjs), [mail](../tests/mail-review.test.mjs) and [memory](../tests/memory-tools.test.mjs).
+
+## Losing a worker cycle when shortening a test
+
+A fixed sleep can end before a worker runs. Removing it can also skip the next poll, including the check for a changed subscription or permission. Drive the workers through another cycle and wait for an observable result before asserting delivery or changing access. Run [the mailbox review test](../tests/mail-review.test.mjs) to check synchronization, pending drafts and revocation. Verify that a delayed SMTP retry requires confirmation after an exemption is removed with [the mail tests](../tests/mail-attachments.test.mjs).
+
+Register wakeups before reading the queue so work arriving during a read cannot sleep until the idle deadline. On an empty host, submit an event while a scan is in progress. Verify the next pass starts without advancing the timer. Check [meeting tests](../tests/minutes.test.mjs) for a disabled start and continued access to stop and publish.
+
 ## Rebuilding large dependency graphs on every plugin load
 
 Paseo checks imports and bundles both entry points when loading a directory plugin. Direct runtime imports of a large SDK, mail client or parser can bring hundreds of files back into that work. Re-export the required values through the corresponding client or server dependency entry point. Keep type imports separate, keep host modules external and preserve the SDK's protocol validation.
 
-Run `npm run prepare` and `node --test tests/plugin-build.test.mjs` to check both input budgets and the server size. For timing, run the installed host's `compileDirectoryPlugin` on clean production installs in fresh processes. Compare wall time and CPU time on the same machine. Measure preparation separately.
+A single bundle can still initialize every client eagerly. Keep heavy client imports inside the first-use loader. Run `npm run prepare` and `node --test tests/plugin-build.test.mjs` for loading order, input budgets and server size. For timing, run the installed host's `compileDirectoryPlugin` on clean production installs in fresh processes. Compare wall time and CPU time on the same machine. Measure preparation separately.
 
 ## Exposing a union at the root of a tool input schema
 

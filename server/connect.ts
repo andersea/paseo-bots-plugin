@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import type { MinutesLanguage } from "../shared/minutes-language.ts";
-import { connectApp, connectSettingsApps, connectApps, type ConnectApp, type ConnectLocale, type ConnectState } from "../shared/connect.ts";
+import { connectSettingsApps, type ConnectApp, type ConnectState } from "../shared/connect.ts";
 import { composioManageUrl } from "./connect-composio.ts";
 import { readJson, writeJson } from "./json-file.ts";
 import { createKeyedSerialQueue } from "./serial-queue.ts";
@@ -12,7 +12,7 @@ const connection = z.object({ revision: z.uuid(), credential: connectCredential 
 type Connection = z.infer<typeof connection>;
 type Attempt = { controller: AbortController; state: Extract<ConnectState, { kind: "waiting" }> | { kind: "starting" } };
 
-export function createConnect(root: string, lifetime: AbortSignal, providers: Record<(typeof connectApps)[ConnectApp]["provider"], ConnectProvider>) {
+export function createConnect(root: string, lifetime: AbortSignal, providers: Record<ConnectApp, ConnectProvider>) {
   const directory = join(root, "connect");
   const queue = createKeyedSerialQueue<ConnectApp>();
   const attempts = new Map<ConnectApp, Attempt>();
@@ -20,8 +20,8 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
   const readPolicyMessages = new Map<ConnectApp, NonNullable<ConnectError["providerMessage"]>>();
   const leases = new Map<ConnectApp, AbortController>();
   function resolve(id: ConnectApp) {
-    const app = connectApps[connectApp.parse(id)];
-    return { app, provider: providers[app.provider], file: join(directory, id + ".json") };
+    if (!Object.hasOwn(providers, id)) throw new Error("CONNECT_UNAVAILABLE");
+    return { provider: providers[id], file: join(directory, id + ".json") };
   }
   async function saved(file: string) {
     const value = await readJson<unknown>(file, null);
@@ -40,8 +40,9 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       ...(providerMessage && { providerMessage }) };
   }
   async function state(id: ConnectApp): Promise<ConnectState> {
-    const { file } = resolve(id);
-    const record = await saved(file);
+    return stateFor(id, await saved(resolve(id).file));
+  }
+  function stateFor(id: ConnectApp, record: Connection | null): ConnectState {
     const pending = attempts.get(id);
     const stored = record ? { saved: true } : {};
     if (pending) return { ...pending.state, ...stored };
@@ -51,13 +52,11 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
     if (record.credential.kind === "lark" && record.credential.identity === "user" && !record.credential.userId) {
       return { kind: "reauthorize", saved: true };
     }
-    if (record.credential.kind === "oauth" && record.credential.expiresAt !== undefined &&
-        record.credential.expiresAt <= Date.now() && !record.credential.refreshToken) return { kind: "reauthorize", saved: true };
     return publicState(id, record);
   }
   async function checkPrerequisites(id: ConnectApp, context: ProviderContext) {
-    const { app, provider } = resolve(id);
-    const result = await provider.inspect(app, context);
+    const { provider } = resolve(id);
+    const result = await provider.inspect(context);
     if (result !== "ready") {
       feedback.set(id, { kind: result });
       return false;
@@ -120,9 +119,9 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
     }
     return state(id);
   }
-  function begin(id: ConnectApp, locale: ConnectLocale) {
+  function begin(id: ConnectApp) {
     return queue(id)(async () => {
-      const { app, provider, file } = resolve(id);
+      const { provider, file } = resolve(id);
       if (attempts.has(id) || provider.connectVault) return state(id);
       if (provider.readSession) return attachSession(id, provider.readSession);
       const context = { root: directory, signal: lifetime };
@@ -134,8 +133,8 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       const attempt: Attempt = { controller, state: { kind: "starting" } };
       attempts.set(id, attempt);
       feedback.delete(id);
-      void provider.authorize(app, {
-        ...context, signal, locale,
+      void provider.authorize({
+        ...context, signal,
         onUrl(url) {
           if (!signal.aborted && attempts.get(id) === attempt) attempt.state = { kind: "waiting", url };
         },
@@ -168,7 +167,8 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       const { provider, file } = resolve(id);
       const previous = await saved(file);
       const existing = previous?.credential.kind === "obsidian" ? previous.credential : undefined;
-      if (!input.revision && (await state(id)).kind === "connected") return state(id);
+      const current = stateFor(id, previous);
+      if (!input.revision && current.kind === "connected") return current;
       if (input.revision && (!existing || previous?.revision !== input.revision)) throw new Error("CONNECT_UNAVAILABLE");
       if (!provider.connectVault) throw new Error("CONNECT_UNAVAILABLE");
       let credential;
@@ -197,31 +197,21 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
     return queue("obsidian")(async () => {
       const { file } = resolve("obsidian");
       const record = await saved(file);
-      if (record?.credential.kind !== "obsidian" || record.revision !== revision || (await state("obsidian")).kind !== "connected") {
+      if (record?.credential.kind !== "obsidian" || record.revision !== revision || stateFor("obsidian", record).kind !== "connected") {
         throw new Error("OBSIDIAN_CONNECTION_CHANGED");
       }
       return run(record.credential, lifetime);
     });
   }
   async function access<T>(id: ConnectApp, use: (record: Connection, context: ProviderContext) => Promise<T>, revision?: string) {
-    const { app, file, provider } = resolve(id);
+    const { file } = resolve(id);
     const { record, context } = await queue(id)(async () => {
-      let record = await saved(file);
-      if (!record || (revision && revision !== record.revision) || (await state(id)).kind !== "connected") throw new Error("CONNECT_UNAVAILABLE");
+      const record = await saved(file);
+      if (!record || (revision && revision !== record.revision) || stateFor(id, record).kind !== "connected") throw new Error("CONNECT_UNAVAILABLE");
       const lease = leases.get(id) ?? new AbortController();
       const context = { root: directory, signal: AbortSignal.any([lifetime, lease.signal]) };
       if (!await checkPrerequisites(id, context)) throw new Error("CONNECT_UNAVAILABLE");
       leases.set(id, lease);
-      const credential = record.credential;
-      if (credential.kind === "oauth" && credential.expiresAt !== undefined && credential.expiresAt < Date.now() + 30_000 && provider.refresh) {
-        try {
-          record = { ...record, credential: await provider.refresh(app, credential, context) };
-          await writeJson(file, record, { flush: true, signal: context.signal });
-        } catch (error) {
-          if (error instanceof ConnectError && error.state === "reauthorize") feedback.set(id, { kind: "reauthorize" });
-          throw error;
-        }
-      }
       return { record, context };
     });
     try {
@@ -242,10 +232,6 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       }
       throw error;
     }
-  }
-  function allowed(id: ConnectApp, name: string) {
-    const app = connectApps[id];
-    return !("readTools" in app) || app.readTools.some((tool) => tool === name);
   }
   return {
     state, cancel, begin, disconnect, configureObsidian, useObsidian, useRevision,
@@ -277,14 +263,13 @@ export function createConnect(root: string, lifetime: AbortSignal, providers: Re
       }, revision);
     },
     tools(id: ConnectApp) {
-      const { app, provider } = resolve(id);
-      return access(id, async ({ credential }, context) =>
-        (await provider.tools(app, credential, context)).filter(({ name }) => allowed(id, name)));
+      const { provider } = resolve(id);
+      return access(id, ({ credential }, context) => provider.tools(credential, context));
     },
     read(id: ConnectApp, name: string, args: ConnectArgs, revision?: string, confirmed = false) {
-      const { app, provider } = resolve(id);
-      if (!allowed(id, name)) return Promise.reject(new Error("CONNECT_TOOL_DENIED"));
-      return access(id, ({ credential }, context) => provider.read(app, credential, name, args, context, confirmed), revision);
+      const { provider } = resolve(id);
+      if (provider.allowsTool && !provider.allowsTool(name)) return Promise.reject(new Error("CONNECT_TOOL_DENIED"));
+      return access(id, ({ credential }, context) => provider.read(credential, name, args, context, confirmed), revision);
     },
   };
 }

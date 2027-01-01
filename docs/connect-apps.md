@@ -1,96 +1,66 @@
 # Contribute a Connect app
 
-Connect apps are part of the Paseo Bots source repository. Submit a source pull request with a stable app ID and one repeatable read-only example.
+First check [Composio](https://docs.composio.dev/docs/consumer-agents). Its Tool Router already supports connected toolkits such as Notion, scoped to the linked user and project. Legacy Notion cards resolve to Composio and keep their original task and read-only instructions.
 
 ## Register the app
 
-Add an entry to [the app registry](../shared/connect.ts). A standard OAuth MCP app can reuse the existing provider. This example uses placeholder origins for a controlled test service.
+Use one stable ID for the [registry entry](../shared/connect.ts), [icon](../shared/connect-icons.ts), [localized descriptions](../client/strings.ts) and [server provider](../index.server.ts). Keep credentials and execution policy on the host.
 
-```ts
-"example-docs": {
-  name: "Example Docs",
-  icon: "example-docs",
-  description: "connectExampleDocsDescription",
-  provider: "remote-mcp",
-  endpoint: "https://mcp.example.com/mcp",
-  oauth: {
-    kind: "discovery",
-    origins: ["https://mcp.example.com", "https://accounts.example.com"],
-    scopes: ["documents.read"],
-  },
-  readTools: ["search_documents", "read_document"],
-},
-```
-
-Set the official MCP endpoint, permitted OAuth origins, and the minimum authorization scopes. Use the exact upstream tool names. Add the product icon to [the icon catalog](../shared/connect-icons.ts) and the English and Simplified Chinese descriptions to [the translations](../client/strings.ts). The registry supplies the app to settings, chat cards, and the server dispatcher.
-
-The [remote MCP provider](../server/connect-mcp.ts) uses Streamable HTTP and discovers the upstream input schemas. When a registry entry declares `readTools`, the [connection service](../server/connect.ts) filters discovery and dispatch through that list. Composio scopes native MCP search to connected toolkits without preloading their actions. It requests [one-time approval](agent-guide.md) through MCP elicitation for create, update and destructive actions. The remote provider validates arguments against the current tool schema and preserves source links in results.
+Verified Bot sessions, including delegated chats, schedules and event tasks, use `bot_action` with `op` set to `bot_connect`. For discovery, pass `action: discover`, the app ID and the user’s original task in `args`. Use only listed tools and their input schemas. To inspect the operation, call `bot_query` with `{"op":"help","args":{"op":"bot_connect"}}`. Ordinary workspace chats cannot invoke this operation.
 
 ## Implement a provider when the protocol differs
 
-Use the [provider contract](../server/connect-provider.ts). The [Feishu CLI adapter](../server/connect-lark.ts) illustrates an alternative authorization and transport.
+Follow the [provider contract](../server/connect-provider.ts) and [connection lifecycle](../server/connect.ts). Disconnect invalidates the saved revision and aborts active calls.
 
-- `inspect` reports host prerequisites. Keep it safe to call while rendering status.
-- `authorize` supplies a verified OAuth URL through `onUrl` and passes the resulting server-side credential to `commit`. Honor the abort signal and clean up abandoned OAuth state. For an existing CLI login, `readSession` checks the host's active CLI identity and returns the account metadata for the connection.
-- `tools` returns read tool metadata. `read` validates its arguments and performs the bounded read. Use a fixed CLI executable and argument array and verify that the CLI is still using the connected identity.
-- Add `refresh` or `dispose` if the provider needs them. Emit only safe connection states and explicitly approved provider messages. Keep tokens, device codes, secrets, and unfiltered diagnostics server-side. Reuse [the HTTP proxy dispatcher](../server/http-proxy.ts) and honor the launching environment's proxy exclusions.
-
-The host store isolates connection records by app. Disconnect invalidates the authorization revision and aborts active calls. The tool is available to verified Bot sessions, including delegated chats, scheduled runs and event tasks. Ordinary workspace sessions cannot use it. The app contract exposes tool discovery and invocation.
+- Check prerequisites in `inspect`. Choose `authorize` with `commit`, `readSession` for a CLI login or `connectVault` for vault selection. Honor cancellation, clean up credentials with `dispose` when needed and keep tokens, device codes and raw diagnostics on the host.
+- Expose only supported operations in `tools`. For fixed reads, match `allowsTool` to `read`. Reject unknown tools and validate identity and arguments before execution. The [Feishu adapter](../server/connect-lark.ts) uses a fixed executable and argument arrays.
+- Use the [shared MCP client](../server/connect-mcp.ts) for pagination, schema validation and cleanup. Composio checks connected toolkits and requests [one-time approval](agent-guide.md) for each write through MCP elicitation. Never retry a pending write.
+- Use [proxyFetch](../server/http-proxy.ts) for HTTP and pass inherited proxies and exclusions to child processes. Limit service origins, scopes, timeouts and redirects in the adapter.
 
 ## Host setup
 
-| App | Requirement | Authorization |
-| --- | --- | --- |
-| Obsidian | Desktop Obsidian with the official CLI enabled on the daemon host. | Reconnect existing vaults. Confirm each write in the original Bot chat. |
-| Composio | A browser and access to Composio on the Paseo host | The CLI browser approval binds a user credential to the host. A consumer project scopes the shared Tool Router MCP. Manage individual apps, including Notion, in the Composio dashboard. |
-| Feishu Docs | Install official `lark-cli` 1.0.101 or a compatible 1.x release on the host PATH. An absolute `PASEO_CONNECT_LARK_CLI` may point to the installed binary. | Configure the CLI on the Paseo daemon host. The plugin checks `lark-cli auth status --json` and uses its active user or app identity. Feishu evaluates permissions for each command. |
-| Apple apps | Paseo daemon on macOS with Node.js 20 or later. The plugin includes `mcp-icloud` 2.1.4. | Select **Connect** to check the local MCP server. macOS manages Automation access per app. |
-| Email | Use the existing account and provider requirements. | The **Email** row opens existing mailbox management. Sending and mail modifications keep their existing authorization and review behavior. |
-
-Run browser OAuth from the desktop on the same machine as the Paseo daemon. The OAuth listener binds only to IPv4 loopback on an available port. Use a demo vault to verify Obsidian writes.
+Open **Settings → Plugins → Paseo Bots → Connect apps**. For Composio, approve the host’s browser sign-in link. The CLI binds the credential to this host. Use **Manage apps** to connect individual services in the dashboard. For mailbox accounts, see [Email](email.md).
 
 ### Connect Obsidian
 
-1. Install a compatible [Obsidian desktop build](https://obsidian.md/help/cli). Enable **Settings → General → Command line interface**. Follow the registration prompt if required. Run `obsidian help` as the daemon user. The connector looks for the executable in the daemon's trusted PATH and also checks the bundled macOS CLI. A first command can launch Obsidian and bring its window forward.
-2. Verify that `obsidian vaults verbose` lists the intended vaults. Give each vault a unique name. The connector checks the vault name, base path and ID on every operation. Use an isolated desktop profile with a demo vault for testing.
-3. Select **Connect** in the chat card or **Connect apps**. A single vault connects directly. With multiple vaults, check the ones to share with your Bots and choose **Connect selected**. The CLI uses the desktop user’s permissions. No API key is required. Reconnect to replace an old connection. Open **Details** to see the connected vaults, add more or disconnect one. Changing the vault list invalidates outstanding reviews.
-4. In both foreground and background chats, search for a phrase across two vaults with the same Markdown path. Check the vault name in each result. Read one exact path using the vault name. Review the proposed vault, path and content before confirming a create, append or replacement. Cancel a separate draft. Edit a note between staging and confirmation and verify a conflict. Read again and review a new draft. Verify duplicate creates fail and disconnecting or reconnecting invalidates pending reviews.
+1. Enable **Settings → General → Command line interface** in [Obsidian desktop](https://obsidian.md/help/cli). Complete registration if prompted. As the daemon user, run `obsidian help` and `obsidian vaults verbose`. The adapter checks the trusted PATH and bundled macOS CLI. The first command may launch Obsidian.
+2. Give vaults unique names. Choose **Connect** in settings or the chat card. A single vault connects directly. For multiple vaults, choose which to share and select **Connect selected**. The CLI uses desktop permissions without an API key.
+3. Reconnect old vaults. Use **Details** to add or disconnect vaults. Changing the selection invalidates pending reviews. Confirm the vault, path and content of **each write** in the original Bot chat.
 
-The adapter calls the official CLI's `eval` command with a fixed program and encoded JSON data. The Bot cannot supply executable code. Local processes with permission to inspect command arguments can see the encoded data. Search checks Markdown text for a case-insensitive substring and returns up to 20 notes per vault. A large vault can exceed the CLI timeout.
+The adapter checks each vault’s name, base path and ID. It calls CLI `eval` with a fixed program and encoded JSON. Bots cannot supply code. Local processes able to inspect command arguments can see that data. Search matches case-insensitive Markdown substrings in up to 20 results per vault. Large vaults can time out.
 
-Updates check the SHA-256 version and compare the exact text inside `Vault.process`. Creation checks for an existing path and calls `Vault.create`. External editors and sync clients can still race the final write, including between the existence check and creation. After a timeout or lost response, inspect the note before proposing another write. A running desktop operation can finish after the CLI exits.
+Updates check the SHA-256 version and compare exact text inside `Vault.process`. Creation checks the path before `Vault.create`. External editors and sync clients can race either write. Desktop operations may outlive the CLI. Inspect the note after a timeout or lost response before retrying.
+
+Test both foreground and background chats with two isolated demo vaults containing the same path. Check vault names in results and read by vault and path. Try create, append, replace, cancellation and duplicate creation. Edit between draft and confirmation to trigger a conflict, then reread and prepare a fresh draft. Verify that disconnecting or reconnecting invalidates pending approvals.
 
 ### Connect Feishu Docs from a terminal
 
-1. Use the same OS account that runs the Paseo daemon. If you use a non-default CLI configuration directory, set the same `LARKSUITE_CLI_CONFIG_DIR` and, if applicable, `LARKSUITE_CLI_DATA_DIR` in the daemon's launch environment.
-2. If the CLI has no app configuration, run `lark-cli config init --new --brand feishu` and complete the CLI prompts.
-3. Run `lark-cli auth status`. The CLI can use an app identity or a user identity. If you want to act as a user, sign in through the CLI with the scopes needed for your work. The following example requests document read and search scopes.
+Install [lark-cli](https://github.com/larksuite/cli) 1.0.101 or compatible 1.x on the daemon’s PATH, or set `PASEO_CONNECT_LARK_CLI` to its absolute path. Use the daemon’s OS account and match any custom `LARKSUITE_CLI_CONFIG_DIR` and `LARKSUITE_CLI_DATA_DIR`.
 
-   ```sh
-   lark-cli auth login --scope "docx:document:readonly wiki:node:read search:docs:read"
-   lark-cli auth status
-   ```
+If unconfigured, run `lark-cli config init --new --brand feishu`. Check `lark-cli auth status` for the active app or user. To sign in as a user for document reads and search, run
 
-4. In **Connect apps**, select **Connect** or **Check again** for **Feishu Docs**. Select **Details** to see the active identity. Paseo displays the CLI name when available, or the identity type. The CLI manages its own credentials. **Disconnect** removes the connection from Paseo and leaves the terminal login available.
+```sh
+lark-cli auth login --scope "docx:document:readonly wiki:node:read search:docs:read"
+lark-cli auth status
+```
 
-If Feishu reports that data security policy blocks the requested scope, ask your Feishu organization administrator to review the policy and the CLI app's document permissions. Give them the Feishu error from the terminal or **Connect apps**, depending on where the request failed. If the organization policy permits the app and Feishu still refuses the scope, contact Feishu support with the error and any request ID shown by the CLI.
+Select **Connect** or **Check again** and verify the identity in **Details**. Paseo checks `lark-cli auth status --json`. Feishu checks each command. **Disconnect** leaves the CLI login intact. For policy refusals, show the terminal or card error to your administrator to check app permissions. If permitted but still blocked, send the error and request ID to Feishu support.
 
 ### Connect Apple apps
 
-Select **Connect** beside **Apple apps** on the Mac that runs the Paseo daemon. The [Apple apps provider](../server/connect-apple.ts) starts [mcp-icloud](https://github.com/MrGo2/icloud-mcp) in local mode over standard input and output. The connection record contains no Apple credentials. On the first read from an app, macOS can ask whether the Paseo host may control it. Manage that access under **System Settings → Privacy & Security → Automation**. Reading Messages additionally requires `imsg` on the host and macOS Full Disk Access.
+On the daemon Mac with Node.js 20 or later, select **Connect**. The [Apple adapter](../server/connect-apple.ts) runs bundled [mcp-icloud](https://github.com/MrGo2/icloud-mcp) 2.1.4 locally over standard input and output. It stores no Apple credentials.
 
-The registry lists read tools for Calendar, Mail, Contacts, Reminders, Notes, Messages, and Safari. Tool results may go to the Bot's model provider. **Disconnect** removes the Paseo connection. System Settings manages the separate macOS grants.
+Only approved reads for Calendar, Mail, Contacts, Reminders, Notes, Messages and Safari are available. Results may reach the Bot’s model provider. Approve macOS prompts per app under **System Settings → Privacy & Security → Automation**. Messages also requires `imsg` and Full Disk Access. **Disconnect** removes the Paseo connection and leaves macOS permissions intact.
 
 ## Verify and submit the PR
-
-Run type checks and the connector tests.
 
 ```sh
 npm run typecheck
 npm test
-node --experimental-strip-types --test tests/connect.test.mjs tests/connect-providers.test.mjs tests/connect-composio.test.mjs tests/agent-scope.test.mjs
 ```
 
-In an isolated Paseo Web instance, open **Settings → Plugins → Paseo Bots → Connect apps**. Check the app's initial, pending, successful, cancelled, and disconnected states. In a foreground Bot chat, try “Summarize the project plan in Example Docs and include the source link.” Complete authorization only through the card and use **Continue query** or **Continue request**, as shown on the card. Verify that a second Bot can use the same host connection and that an ordinary workspace chat has no `bot_connect` tool. Check an old chat after disconnect. A controlled OAuth/MCP service can verify the protocol when provider accounts are unavailable.
+For targeted checks, use `node --experimental-strip-types --test tests/connect*.test.mjs tests/agent-scope.test.mjs` with controlled CLI and MCP fixtures.
 
-Include the registry, localized assets, provider code if needed, and the read-only test and example prompt. Document permissions and any account or host versions that still need real-world verification. See [Composio consumer agents](https://docs.composio.dev/docs/consumer-agents), and the [official Feishu CLI](https://github.com/larksuite/cli).
+In [isolated Paseo Web](../AGENTS.md#testing-and-screenshots), verify initial, pending, connected, cancelled and disconnected states. In foreground and background Bot chats, ask “Summarize the project plan in Example Docs and include the source link.” Authorize via the card and choose **Continue query** or **Continue request**. Verify access from a second Bot, rejection in an ordinary workspace and loss of access in an old chat after disconnect.
+
+Submit the registry entry, localized assets, provider changes, a repeatable read-only test and its example prompt. Document permissions and any accounts or host versions left unverified.

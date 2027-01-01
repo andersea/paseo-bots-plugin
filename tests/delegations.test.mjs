@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDelegations, DELEGATION_BOT_KEY, DELEGATION_TASK_KEY } from "../server/delegations.ts";
+import { delegationTargets, selectTarget } from "../server/delegation-targets.ts";
+import { DELEGATION_BOT_KEY, DELEGATION_TASK_KEY, createDelegations } from "../server/delegations.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("first-turn result is queued for the original agent once, even after an uncertain send and restart", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-delegations-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "host", agentId: "source" };
   const created = [];
   const sends = [];
@@ -59,8 +58,7 @@ test("first-turn result is queued for the original agent once, even after an unc
 });
 
 test("a recorded first-turn event survives a timeline failure and retries a definitively unsent report", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-delegations-recovery-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "host", agentId: "source" };
   let child;
   let firstMessageId;
@@ -106,8 +104,7 @@ test("a recorded first-turn event survives a timeline failure and retries a defi
 });
 
 test("a rejected task creation is retried under the same key and then reported as failed", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-delegations-creation-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "host", agentId: "source" };
   const attempts = [];
   const reports = [];
@@ -137,8 +134,7 @@ test("a rejected task creation is retried under the same key and then reported a
 });
 
 test("an unconfirmed creation returns a stable run to check later instead of claiming it started", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-delegation-confirm-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "host", agentId: "source" };
   const attempts = [];
   let restored = false;
@@ -170,8 +166,7 @@ test("an unconfirmed creation returns a stable run to check later instead of cla
 });
 
 test("initial creation still returns the task ID when confirmation finds the child already archived", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bot-delegation-confirm-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "host", agentId: "source" };
   let child;
   const paseo = {
@@ -196,8 +191,7 @@ test("initial creation still returns the task ID when confirmation finds the chi
 });
 
 test("a remote result survives restart and reaches only the originating chat with its host address", async t => {
-  const root = await mkdtemp(join(tmpdir(), "delegation-hosts-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const source = { serverId: "work", agentId: "caller" };
   const home = createDelegations(join(root, "home"), () => false);
   const work = () => createDelegations(join(root, "work"), () => false);
@@ -242,7 +236,6 @@ test("a remote result survives restart and reaches only the originating chat wit
 });
 
 test("delegation resolves only unique live names and keeps same-id Bots on different hosts distinct", async () => {
-  const { delegationTargets, selectTarget } = await import("../server/delegation-targets.ts");
   const hosts = ["home", "offline", "disabled", "missing"].map(serverId => ({ serverId, label: serverId,
     enabled: serverId !== "disabled", status: serverId === "offline" ? "offline" : "online" }));
   const result = await delegationTargets({ self: { serverId: "work", label: "Work" }, hosts },

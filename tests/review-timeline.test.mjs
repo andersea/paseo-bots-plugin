@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createReviewTimeline } from "../server/review-timeline.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 test("reopening a chat retries only its undelivered, latest review row", async (t) => {
-  const { createReviewTimeline } = await import("../server/review-timeline.ts");
-  const root = await mkdtemp(join(tmpdir(), "bot-review-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const timeline = createReviewTimeline(Promise.resolve(root));
   const sent = [];
   const origin = { id: "origin", timeline: { async append(item) {
@@ -30,9 +29,7 @@ test("reopening a chat retries only its undelivered, latest review row", async (
 });
 
 test("resolved reviews stay together at the visible queue anchor across reopening", async (t) => {
-  const { createReviewTimeline } = await import("../server/review-timeline.ts");
-  const root = await mkdtemp(join(tmpdir(), "bot-review-anchor-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const timeline = createReviewTimeline(Promise.resolve(root));
   const items = new Map();
   const chat = { id: "origin", timeline: {
@@ -56,9 +53,7 @@ test("resolved reviews stay together at the visible queue anchor across reopenin
 });
 
 test("restore looks past unrelated timeline rows and replaces a stale review", async (t) => {
-  const { createReviewTimeline } = await import("../server/review-timeline.ts");
-  const root = await mkdtemp(join(tmpdir(), "bot-review-stale-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const reviews = createReviewTimeline(Promise.resolve(root));
   const sent = [];
   const chat = { id: "origin", timeline: {
@@ -76,9 +71,7 @@ test("restore looks past unrelated timeline rows and replaces a stale review", a
 });
 
 test("a damaged receipt file preserves live delivery and independent storage in another chat", async (t) => {
-  const { createReviewTimeline } = await import("../server/review-timeline.ts");
-  const root = await mkdtemp(join(tmpdir(), "bot-review-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const directory = join(root, "review-timeline");
   const file = (id) => join(directory, createHash("sha256").update(id).digest("hex") + ".json");
   await mkdir(directory);

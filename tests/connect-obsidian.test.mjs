@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mockObsidianCli } from "./fixtures/obsidian-cli.mjs";
 import { connectObsidian, obsidianProvider, readObsidian, writeObsidian } from "../server/connect-obsidian.ts";
-import { connectApps, connectRpc } from "../shared/connect.ts";
+import { connectRpc } from "../shared/connect.ts";
 
 test("Connect accepts a keyless request and rejects legacy secrets", () => {
   const request = { action: "connect-obsidian" };
@@ -41,7 +41,7 @@ test("CLI preserves exact Markdown and checks the reviewed content inside proces
   assert.equal(await write({ operation: "create" }), "conflict");
   const note = await readObsidian(credential, path, signal);
   assert.equal(note.markdown, markdown);
-  const matches = await obsidianProvider.read(connectApps.obsidian, credential, "search_obsidian_notes", { query: "中文" }, { root: "", signal });
+  const matches = await obsidianProvider.read(credential, "search_obsidian_notes", { query: "中文" }, { root: "", signal });
   assert.deepEqual(matches.map(item => item.filename), [path]);
   await install("race");
   assert.equal(await write({ operation: "replace", version: note.version }), "conflict");
@@ -69,6 +69,7 @@ test("same paths in selected vaults stay distinct and search labels each result"
   assert.equal(await writeObsidian(credential, { operation: "create", vault: "Other", path, markdown: "Example 2" }, signal), "done");
   assert.equal((await readObsidian(credential, path, signal, "Demo")).markdown, "Example text");
   assert.equal((await readObsidian(credential, path, signal, "Other")).markdown, "Example 2");
-  const hits = await obsidianProvider.read(connectApps.obsidian, credential, "search_obsidian_notes", { query: "Example" }, { root: "", signal });
+  const hits = await obsidianProvider.read(credential, "search_obsidian_notes", { query: "Example" }, { root: "", signal });
+  await assert.rejects(obsidianProvider.read(credential, "unknown", { query: "Example" }, { root: "", signal }), /CONNECT_TOOL_DENIED/);
   assert.deepEqual(hits.map(hit => hit.vault), ["Demo", "Other"]);
 });

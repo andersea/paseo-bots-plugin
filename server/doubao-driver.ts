@@ -5,7 +5,7 @@ import { access, readFile, readlink, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { createSpeech, offlineWorker, type Source } from "./doubao.ts";
+import type { createSpeech, Source } from "./doubao.ts";
 import type { MeetingDriver, MeetingSegment } from "./meetings.ts";
 
 const execute = promisify(execFile);
@@ -111,6 +111,7 @@ export function recoveryDue(now: number, last: number, requested?: number) {
 }
 
 async function capture(path: string, args: string[], binary: string, signal?: AbortSignal): Promise<MeetingSegment> {
+  const { createSpeech, offlineWorker } = await import("./doubao.ts");
   signal?.throwIfAborted();
   const worker = offlineWorker(binary);
   await worker.prepare();
@@ -261,8 +262,8 @@ async function capture(path: string, args: string[], binary: string, signal?: Ab
   };
 }
 
-export function doubaoDriver(home: string, directory: () => Promise<string>, data: Promise<string>): MeetingDriver {
-  const replay = process.env.PASEO_BOTS_MEETING_REPLAY;
+export function doubaoDriver(home: string, directory: () => Promise<string>, data: Promise<string>,
+  replay = process.env.PASEO_BOTS_MEETING_REPLAY): MeetingDriver {
   async function prepare(environment: string) {
     if (process.platform !== "darwin" || process.arch !== "arm64") throw Error("unsupported");
     if (replay && !isAbsolute(replay)) throw Error("source");

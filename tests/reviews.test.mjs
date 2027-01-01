@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as skillModule from "../server/skills.ts";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import * as storeModule from "../server/store.ts";
-import * as skillModule from "../server/skills.ts";
+import { z } from "zod";
+import { createReviews } from "../server/reviews.ts";
+import { createStore } from "../server/store.ts";
+import { botCreate, botEdit, profile, reviewRpc } from "../shared/bots.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 async function fixture(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-review-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const store = storeModule.createStore(root);
+  const root = await tempDir(t);
+  const store = createStore(root);
   await store.bind("primary", "agent-one");
-  const { createReviews } = await import("../server/reviews.ts");
   return { store, reviews: createReviews(store, root), root };
 }
 
@@ -89,15 +90,11 @@ test("confirming a Skill only depends on the file being approved", async (t) => 
 });
 
 test("the agent tool schema accepts the same hex colors shown in Bot settings", async () => {
-  const { z } = await import("zod");
-  const { profile } = await import("../shared/bots.ts");
   const wireSchema = z.fromJSONSchema(z.toJSONSchema(profile));
   assert.equal(wireSchema.safeParse({ name: "Release desk", color: "#7FB8E4" }).success, true);
 });
 
 test("botEdit rejects unrecognized top-level keys so a mistyped target cannot fall back to the caller", async () => {
-  const { z } = await import("zod");
-  const { botEdit } = await import("../shared/bots.ts");
   const otherId = "11111111-1111-4111-8111-111111111111";
   assert.equal(botEdit.safeParse({ profile: { role: "Concise." } }).success, true);
   assert.equal(botEdit.safeParse({ targetId: otherId, profile: { role: "Concise." }, replace: "draft-1" }).success, true);
@@ -221,14 +218,7 @@ test("queued reviews preserve their order through replacement and block out-of-o
 });
 
 test("chat creation carries the optional memory setting through review and saves the final choice", async (t) => {
-  const { botCreate, reviewRpc } = await import("../shared/bots.ts");
-  const { createStore } = await import("../server/store.ts");
-  const { createReviews } = await import("../server/reviews.ts");
-  const { mkdtemp, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const root = await mkdtemp(join(tmpdir(), "bot-review-memory-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root, false);
   const reviews = createReviews(store, root);
   const owner = await store.create({ name: "Owner" });

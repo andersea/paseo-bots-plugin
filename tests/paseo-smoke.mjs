@@ -1,23 +1,15 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { readFile, access, realpath } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { createPaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
-import { execCommand } from "@getpaseo/plugin/server";
-import { createOwnerIpcClient } from "../server/schedules.ts";
+import { createLocalClient } from "../server/schedules.ts";
 
-const daemonStatus = async (...args) =>
-  JSON.parse((await execCommand("paseo", ["daemon", "status", ...args, "--json"])).stdout);
-const daemonClient = async ({ listen, home, ownerEndpoint }) => (ownerEndpoint ? createOwnerIpcClient : createHostClient)(ownerEndpoint ?? listen, {
-  clientId: randomUUID(), clientType: "cli", reconnect: { enabled: false },
-  localCredential: ownerEndpoint ? undefined
-    : async () => (await readFile(join(home, "local-credential"), "utf8").catch(() => "")).trim() || undefined,
-});
-const local = await daemonStatus();
-const { home } = local;
-const client = await daemonClient(local);
+const home = process.env.PASEO_HOME;
+assert.ok(home, "Set PASEO_HOME to the isolated test host");
+const client = await createLocalClient(home);
 const call = (input) => client.invokePluginRpc("personal-assistants", "assistants", input);
 const review = (input) => client.invokePluginRpc("personal-assistants", "assistant-reviews", input);
 const rpc = async (input) => {
@@ -57,8 +49,7 @@ async function smokeMissingPeerPlugin() {
 }
 
 async function smokeRemoteProfiles(peerHome) {
-  const host = await daemonStatus("--home", peerHome);
-  const peer = await daemonClient(host);
+  const peer = await createLocalClient(peerHome);
   const remoteIds = [];
   try {
     await peer.connect();
@@ -290,14 +281,27 @@ async function smokeBasics() {
     const handle = createPaseoApi(client).agents.ref(agent.id);
     const childName = tag + "_CHILD";
     const jobName = tag + "_CHAT_TASK";
-    async function runTools(prompt, expected) {
+    async function runTools(goal, requests) {
+      const help = requests.map(({ op }) => ({ op: "help", args: { op } }));
+      function expected({ kind, name, input, metadata, mcp }) {
+        if (kind !== "tool" || (metadata?.serverName !== undefined && metadata.serverName !== "paseo")) return false;
+        const tool = name.replace(/^(?:mcp__paseo__|paseo[._])/, "");
+        if (mcp && (mcp.server !== "paseo" || mcp.tool !== tool)) return false;
+        // A provider may omit the actual call from an approval form. Never infer it from prose.
+        const raw = metadata?.rawRequest?.toolCall?.rawInput;
+        if (raw !== undefined && input !== undefined && !isDeepStrictEqual(input, raw)) return false;
+        const allowed = tool === "bot_action" ? requests : tool === "bot_query" ? help : [];
+        return allowed.some(request => isDeepStrictEqual(request, input ?? raw));
+      }
+      const prompt = goal + "\nCall bot_action once per request using these exact inputs in order. " +
+        "If needed, use bot_query with op=help and args.op set to a listed operation. Leave review drafts pending. " +
+        "Do not use native heartbeats, shell commands, files or other tools. Reply when done.\n" +
+        JSON.stringify(requests);
       let result = await handle.run(prompt, { timeoutMs: 120_000 });
       for (let count = 0; result.status === "permission" && count < 8; count++) {
         const pending = result.final?.pendingPermissions ?? [];
-        assert.ok(pending.length > 0 && pending.every((permission) =>
-          permission.kind === "tool" && (expected.test(permission.name) ||
-            (permission.metadata?.serverName === "paseo" && expected.test(permission.description ?? "")))),
-        "Unexpected test permission: " + JSON.stringify(pending.map(({ name, kind, title, description }) => ({ name, kind, title, description }))));
+        assert.ok(pending.length > 0 && pending.every(expected),
+          "Unverified tool request " + JSON.stringify(pending.map(({ name, kind }) => ({ name, kind }))));
         for (const request of pending) {
           await handle.respondToPermission({ requestId: request.id, response: { behavior: "allow" } });
         }
@@ -307,16 +311,14 @@ async function smokeBasics() {
     }
     let child;
     try {
-      await runTools(
-        "Use the exact tools bot_create, bot_mem_upsert, bot_skills and bot_tasks to perform all four operations now. Only use those four tools: " +
-        "1. Propose a new bot with the exact name " + childName + ' and exact role "Collect reports.". Set its color to #7FB8E4. ' +
-        "2. Remember the exact fact " + tag + "_CHAT_MEMORY under category facts. " +
-        "3. Create a private Skill named conversation-proof with the description Save integration evidence and body Record verified results. " +
-        "4. Propose a heartbeat named " + jobName + " every Monday at 09:00 Asia/Shanghai to summarize the past week. " +
-        "I choose Codex with agent.modeId auto for this schedule. " +
-        "Do not use the built-in create_heartbeat tool. No shell, files, or CLI. Reply when done.",
-        /bot_(create|mem_upsert|skills|tasks)/,
-      );
+      await runTools("Propose a Bot, remember a fact, save a private Skill and propose a weekly Monday report at 09:00 Asia/Shanghai.", [
+        { op: "bot_create", args: { name: childName, role: "Collect reports.", color: "#7FB8E4" } },
+        { op: "bot_mem_upsert", args: { category: "facts", l2: tag + "_CHAT_MEMORY" } },
+        { op: "bot_skills", args: { change: { action: "create", id: "conversation-proof",
+          description: "Save integration evidence", body: "Record verified results." } } },
+        { op: "bot_tasks", args: { change: { action: "save", name: jobName, prompt: "Summarize the past week.",
+          cron: "0 9 * * 1", timezone: "Asia/Shanghai", agent: scheduledAgent } } },
+      ]);
       const scope = { botId: bot.id, agentId: agent.id };
       const { drafts } = await review({ ...scope, op: "list" });
       const botDraft = drafts.find((draft) => draft.kind === "bot.create" && draft.after.name === childName);
@@ -345,12 +347,11 @@ async function smokeBasics() {
     await rpc({ op: "tasks", id: bot.id, change: { action: "delete", id: chatTask.id } });
     console.log("PASS 聊天确认创建 Bot 和定时任务，并直接保存 Skill 和记忆");
 
-    await runTools(
-      "Only call bot_update and bot_skills. First call bot_update with targetId " + child.id +
-      ' and profile.role "Lead with blockers." Then call bot_skills with change.action "edit", id "conversation-proof", ' +
-      'description "Save integration evidence", and body "Record the next decision." Only the Bot role change requires a draft.',
-      /bot_(update|skills)/,
-    );
+    await runTools("Propose a role change for the new Bot and edit the private Skill.", [
+      { op: "bot_update", args: { targetId: child.id, profile: { role: "Lead with blockers." } } },
+      { op: "bot_skills", args: { change: { action: "edit", id: "conversation-proof",
+        description: "Save integration evidence", body: "Record the next decision." } } },
+    ]);
     const scope = { botId: bot.id, agentId: agent.id };
     const { drafts } = await review({ ...scope, op: "list" });
     const botEdit = drafts.find((draft) => draft.kind === "bot.edit");
@@ -364,7 +365,9 @@ async function smokeBasics() {
     assert.equal((await getSkill()).body, "Record the next decision.");
 
     for (const op of ["discard", "confirm"]) {
-      await runTools('Only call bot_skills with change.action "delete" and id "conversation-proof".', /bot_skills/);
+      await runTools("Propose deleting the private Skill.", [
+        { op: "bot_skills", args: { change: { action: "delete", id: "conversation-proof" } } },
+      ]);
       const { drafts } = await review({ ...scope, op: "list" });
       const draft = drafts.find((item) => item.kind === "skill.manage" && item.action === "delete" &&
         item.skills.some(({ id }) => id === "conversation-proof"));

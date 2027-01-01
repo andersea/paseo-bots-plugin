@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { type Client, ElicitRequestSchema, StreamableHTTPError } from "#server-dependencies";
+import { mcpSdk } from "#server-dependencies";
+import type { Client } from "./mcp-sdk.ts";
 import { z } from "zod";
-import { discover, prepareTool, withConnectMcp } from "./connect-mcp.ts";
+import { discover, type McpOperation, prepareTool, withMcp } from "./connect-mcp.ts";
 import { createSerialQueue } from "./serial-queue.ts";
-import { connectFetch } from "./connect-oauth.ts";
-import { ConnectError, composioCredential, type ConnectArgs, type ConnectCredential, type ConnectProvider } from "./connect-provider.ts";
+import { proxyFetch, proxyUrlForHttp } from "./http-proxy.ts";
+import { ConnectError, type ConnectArgs, type ConnectCredential, type ConnectProvider } from "./connect-provider.ts";
 import type { ConnectedApp } from "../shared/connect.ts";
 
 const api = "https://backend.composio.dev/api/v3.1";
@@ -16,7 +17,11 @@ const signInRoutes = new Set([
 const mcpOrigins = new Set(["https://app.composio.dev", "https://backend.composio.dev", "https://mcp.composio.dev"]);
 const nonEmpty = z.string().min(1);
 const slug = z.string().max(100).regex(/^[a-z0-9_-]+$/i);
-type Credential = z.infer<typeof composioCredential>;
+const toolkitInfo = z.object({ name: nonEmpty.max(200) });
+const toolkitList = z.object({
+  toolkits: z.array(slug.toLowerCase()), project_nano_id: z.string().optional(), user_id: z.string().optional(),
+});
+type Credential = Extract<ConnectCredential, { kind: "composio" }>;
 type Identity = Pick<Credential, "userId" | "userKey" | "orgId" | "projectId">;
 
 const execute = "COMPOSIO_MULTI_EXECUTE_TOOL";
@@ -44,10 +49,6 @@ export class ComposioReviewRequired extends Error {
   readonly results: unknown[] = [];
 }
 
-function scope(credential: Identity) {
-  return { "x-user-api-key": credential.userKey, "x-org-id": credential.orgId, "x-project-id": credential.projectId };
-}
-
 function composio(raw: ConnectCredential): Credential {
   if (raw.kind !== "composio") throw new ConnectError("reauthorize");
   return raw;
@@ -70,6 +71,17 @@ function mcpEndpoint(value: string, expectedSession: string) {
 
 export function composioManageUrl(space: string) {
   return dashboard + "/" + encodeURIComponent(space) + "/~/connect/apps";
+}
+
+async function connectFetch(url: string | URL, init: RequestInit = {}) {
+  const timeout = AbortSignal.timeout(25_000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  try {
+    return await proxyFetch(url, { ...init, signal, redirect: "error" });
+  } catch {
+    init.signal?.throwIfAborted();
+    throw new ConnectError(proxyUrlForHttp(url) ? "proxy_failed" : "failed");
+  }
 }
 
 export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_000): ConnectProvider {
@@ -102,27 +114,25 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
     return parsed.data;
   }
 
-  async function toolkit(name: string, credential: Credential, signal: AbortSignal): Promise<ConnectedApp> {
-    const label = name.split(/[-_]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
-    const headers = scope(credential);
-    const metadata = await request("/toolkits/" + name,
-      z.object({ name: nonEmpty.max(200) }), { signal, headers }).catch((error: unknown) => {
+  async function toolkit(slug: string, headers: HeadersInit, signal: AbortSignal): Promise<ConnectedApp> {
+    const metadata = await request("/toolkits/" + slug, toolkitInfo, { signal, headers }).catch((error: unknown) => {
       if (error instanceof ConnectError && error.state === "proxy_failed") throw error;
     });
     signal.throwIfAborted();
-    return { slug: name, name: metadata?.name ?? label };
+    return { slug, name: metadata?.name ?? slug.split(/[-_]/).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(" ") };
   }
 
-  async function connected(credential: Identity, signal: AbortSignal) {
-    const headers = scope(credential);
-    const { toolkits } = await request("/org/consumer/connected_toolkits?" + new URLSearchParams({ user_id: credential.userId }),
-      z.object({ toolkits: z.array(slug.toLowerCase()), project_nano_id: z.literal(credential.projectId).optional(),
-        user_id: z.literal(credential.userId).optional() }), { signal, headers }).catch(async (error: unknown) => {
+  async function connected({ userKey, orgId, projectId, userId }: Identity, signal: AbortSignal) {
+    const headers = { "x-user-api-key": userKey, "x-org-id": orgId, "x-project-id": projectId };
+    const query = new URLSearchParams({ user_id: userId });
+    const { toolkits, project_nano_id = projectId, user_id = userId } = await request("/org/consumer/connected_toolkits?" + query,
+      toolkitList, { signal, headers }).catch(async (error: unknown) => {
       if (!(error instanceof ConnectError) || error.state !== "reauthorize") throw error;
       // An app-list permission error can coexist with a valid MCP credential.
       await request("/auth/session/info", z.object({}), { signal, headers });
       throw new ConnectError("failed");
     });
+    if (project_nano_id !== projectId || user_id !== userId) throw new ConnectError("failed");
     return { headers, toolkits: [...new Set(toolkits)].sort() };
   }
 
@@ -163,12 +173,20 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
       current = { connection: connection ?? url, apps, url };
       return url;
     });
-    return { url, headers, toolkits };
+    function run<T>(use: McpOperation<T>, elicitation = false) {
+      const { StreamableHTTPClientTransport } = mcpSdk();
+      const transport = new StreamableHTTPClientTransport(new URL(url), {
+        fetch: (url, init) => fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
+        requestInit: { redirect: "error", headers },
+      });
+      return withMcp(transport, signal, use, elicitation);
+    }
+    return { url, toolkits, run };
   }
 
   return {
     async inspect() { return "ready"; },
-    async authorize(_app, { signal, onUrl, commit }) {
+    async authorize({ signal, onUrl, commit }) {
       const verifier = randomBytes(32).toString("base64url");
       const login = await request("/cli/create-session", z.object({
         id: nonEmpty.max(300), expiresAt: z.iso.datetime({ offset: true }), code_challenge_method: z.literal("S256"),
@@ -182,12 +200,13 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
       const timeout = AbortSignal.timeout(Math.min(remaining, 10 * 60_000));
       const approval = AbortSignal.any([signal, timeout]);
       onUrl(dashboard + "/?" + new URLSearchParams({ cliKey: login.id }));
+      const loginStatus = z.object({ status: nonEmpty, api_key: nonEmpty.nullish() });
+      const path = "/cli/get-session?" + new URLSearchParams({ id: login.id });
       let userKey: string;
       try {
         for (;;) {
           await delay(pollInterval, undefined, { signal: approval });
-          const linked = await request("/cli/get-session?" + new URLSearchParams({ id: login.id }),
-            z.object({ status: nonEmpty, api_key: nonEmpty.nullish() }), { signal: approval, headers: { "x-cli-session-secret": verifier } });
+          const linked = await request(path, loginStatus, { signal: approval, headers: { "x-cli-session-secret": verifier } });
           if (linked.status === "pending") continue;
           if (linked.status === "expired") throw new ConnectError("timed_out");
           if (linked.status !== "linked" || !linked.api_key) {
@@ -220,28 +239,30 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
     },
     async details(raw, { signal }) {
       const credential = composio(raw);
-      const { toolkits: names } = await connected(credential, signal);
+      const { toolkits: names, headers } = await connected(credential, signal);
       const apps: ConnectedApp[] = [];
       for (let i = 0; i < names.length; i += 8) {
-        apps.push(...await Promise.all(names.slice(i, i + 8).map((name) => toolkit(name, credential, signal))));
+        apps.push(...await Promise.all(names.slice(i, i + 8).map(name => toolkit(name, headers, signal))));
       }
       return { apps: apps.sort((a, b) => a.name.localeCompare(b.name)), manageUrl: composioManageUrl(credential.dashboardSpace) };
     },
-    async tools(_app, raw, { signal }) {
+    async tools(raw, { signal }) {
       const mcp = await router(composio(raw), signal);
       if (!mcp) return [];
-      return withConnectMcp(mcp.url, mcp.headers, signal, async (client) =>
-        (await discover(client, signal)).filter(({ name }) => metaTools.has(name)), fetcher);
+      return (await mcp.run(discover)).filter(({ name }) => metaTools.has(name));
     },
-    async read(_app, raw, name, args, { signal }, confirmed) {
+    async read(raw, name, args, { signal }, confirmed) {
       const mcp = await router(composio(raw), signal);
       if (!mcp || !metaTools.has(name)) throw new Error("CONNECT_TOOL_DENIED");
       const tools = name === execute ? batch.safeParse(args.tools).data : undefined;
       if (name === execute && (!tools || args.sync_response_to_workbench !== false || "input_responses" in args ||
           (confirmed && tools.length !== 1))) throw new Error("CONNECT_INVALID_ARGUMENTS");
-      if (tools?.some(({ tool_slug }) => /^COMPOSIO_/i.test(tool_slug) ||
-          !mcp.toolkits.some(app => tool_slug.toLowerCase().startsWith(app + "_")))) throw new Error("CONNECT_TOOL_DENIED");
-      return withConnectMcp(mcp.url, mcp.headers, signal, async client => {
+      for (const { tool_slug } of tools ?? []) {
+        const key = tool_slug.toLowerCase();
+        if (key.startsWith("composio_") || !mcp.toolkits.some(app => key.startsWith(app + "_"))) throw new Error("CONNECT_TOOL_DENIED");
+      }
+      return mcp.run(async client => {
+        const { ElicitRequestSchema, StreamableHTTPError } = mcpSdk();
         const prepared = prepareTool(client, name, signal);
         const review = new ComposioReviewRequired("COMPOSIO_REVIEW_REQUIRED");
         const { results, pending } = review;
@@ -269,7 +290,7 @@ export function createComposioProvider(fetcher = connectFetch, pollInterval = 2_
         }
         if (pending.length) throw review;
         return results.length === 1 ? results[0] : results;
-      }, fetcher, name === execute);
+      }, name === execute);
     },
   };
 }

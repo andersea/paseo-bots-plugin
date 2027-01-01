@@ -1,10 +1,9 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tempDir } from "./temp-dir.mjs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export async function mockSkillGit(t) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "paseo-skill-git-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const script = join(root, "git.cjs");
   await writeFile(script, `
     const assert = require("node:assert/strict");

@@ -1,7 +1,7 @@
+import { serviceDir } from "./fixtures/temp-dir.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,9 +18,7 @@ const mcp = "https://app.composio.dev/tool_router/v3/trs_demo/mcp";
 const credentials = { "x-user-api-key": "fake-private-key", "x-org-id": "org_personal", "x-project-id": "proj_personal" };
 
 async function fixture(t, { expiresIn = 60_000 } = {}) {
-  const root = await mkdtemp(join(tmpdir(), "composio-connect-"));
-  const lifetime = new AbortController();
-  t.after(async () => { lifetime.abort(); await rm(root, { recursive: true, force: true }); });
+  const { root, signal } = await serviceDir(t);
   const controls = { linked: false, expired: false, appsDown: false, expiresIn, mcpUrl: mcp, calls: [], requests: [], listings: 0 };
   let challenge;
   let pending;
@@ -41,14 +39,17 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       if (req.result) pending.resolve(req.result.action === "accept" && req.result.content.decision === "approve");
       if (req.result || req.id === undefined) return new Response(null, { status: 202 });
       if (controls.expired) return new Response(null, { status: 401 });
-      const result = {
-        initialize: { protocolVersion: req.params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } },
-        "tools/list": { tools: [...meta, "COMPOSIO_REMOTE_WORKBENCH", "COMPOSIO_PROXY_EXECUTE", "COMPOSIO_MANAGE_CONNECTIONS"]
-          .map(name => ({ name, inputSchema: { type: "object" } })) },
-        "tools/call": { isError: controls.error, content: [{ type: "text", text: "demo-user" }] },
-      }[req.method];
-      if (req.method === "tools/list") controls.listings++;
-      if (req.method === "tools/call") {
+      let result;
+      if (req.method === "initialize") {
+        result = { protocolVersion: req.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } };
+      } else if (req.method === "tools/list") {
+        controls.listings++;
+        result = controls.list?.(req.params?.cursor) ?? {
+          tools: [...meta, "COMPOSIO_REMOTE_WORKBENCH", "COMPOSIO_PROXY_EXECUTE", "COMPOSIO_MANAGE_CONNECTIONS"]
+            .map(name => ({ name, inputSchema: { type: "object" } })),
+        };
+      } else if (req.method === "tools/call") {
+        result = { isError: controls.error, content: [{ type: "text", text: "demo-user" }] };
         const tool = req.params.name === execute ? req.params.arguments.tools[0].tool_slug : req.params.name;
         if (req.params.name === execute && controls.executeStatus) return Response.json({}, { status: controls.executeStatus });
         if (tool === "SLACK_FAILED") return Response.json({ jsonrpc: "2.0", id: req.id, result: { isError: true, content: [] } });
@@ -113,7 +114,7 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       assert.equal(target.searchParams.get("user_id"), "demo-user");
       if (controls.appsDown || controls.expired) return Response.json({}, { status: 401 });
       return Response.json({
-        ...(!controls.omitListScope && { project_nano_id: controls.listProject ?? "proj_personal", user_id: "demo-user" }),
+        ...(!controls.omitListScope && { project_nano_id: controls.listProject ?? "proj_personal", user_id: controls.listUser ?? "demo-user" }),
         toolkits: controls.apps ?? ["github", "GitHub", "notion"],
       });
     }
@@ -122,23 +123,29 @@ async function fixture(t, { expiresIn = 60_000 } = {}) {
       return Response.json({ slug, name: slug === "github" ? "GitHub" : "Notion" });
     }
     assert.fail("Unexpected route: " + path);
-  }, 5);
-  const connect = createConnect(root, lifetime.signal, { composio: provider });
+  }, 1);
+  const connect = createConnect(root, signal, { composio: provider, "feishu-docs": {}, obsidian: {}, "apple-apps": {} });
   async function state(kind) {
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      const status = await connect.state("composio");
-      if (status.kind === kind) return status;
-      await delay(5);
-    }
-    assert.fail("Missing state " + kind);
+    let status;
+    await t.waitFor(async () => {
+      status = await connect.state("composio");
+      assert.equal(status.kind, kind);
+    }, { interval: 1, timeout: 5_000 });
+    return status;
   }
   return { root, controls, connect, state };
 }
 
+async function signIn(t, options = {}, expected = "connected") {
+  const app = await fixture(t);
+  Object.assign(app.controls, { linked: true }, options);
+  await app.connect.begin("composio");
+  return { ...app, status: await app.state(expected) };
+}
+
 test("Composio keeps the consumer credential on the host and shares scoped MCP access", async (t) => {
   const { root, controls, connect, state } = await fixture(t);
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   const waiting = await state("waiting");
   assert.equal(waiting.url, "https://dashboard.composio.dev/?cliKey=fake-login");
   controls.linked = true;
@@ -152,9 +159,6 @@ test("Composio keeps the consumer credential on the host and shares scoped MCP a
   const details = await connect.details("composio", connected.revision);
   assert.equal(details.manageUrl, "https://dashboard.composio.dev/demo-workspace/~/connect/apps");
   assert.deepEqual(details.apps.map(({ name }) => name), ["GitHub", "Notion"]);
-  controls.appsDown = true;
-  await assert.rejects(connect.details("composio", connected.revision));
-  controls.appsDown = false;
   const [botOne, botTwo] = await Promise.all([connect.tools("composio"), connect.tools("composio")]);
   assert.deepEqual(botOne.map(({ name }) => name), meta);
   assert.deepEqual(botTwo.map(({ name }) => name), meta);
@@ -173,12 +177,12 @@ test("Composio keeps the consumer credential on the host and shares scoped MCP a
 
 test("Composio cancels a pending sign-in and invalidates all operations at local disconnect", async (t) => {
   const { controls, connect, state } = await fixture(t);
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   await state("waiting");
   await connect.cancel("composio");
   controls.linked = true;
   await state("cancelled");
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   await state("connected");
   const entered = Promise.withResolvers();
   controls.hold = async (signal) => {
@@ -196,11 +200,11 @@ test("Composio cancels a pending sign-in and invalidates all operations at local
 
 test("Composio reports browser approval timeout and allows an explicit retry", async (t) => {
   const { controls, connect, state } = await fixture(t, { expiresIn: 50 });
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   await state("timed_out");
   controls.expiresIn = 60_000;
   controls.linked = true;
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   await state("connected");
 });
 
@@ -231,76 +235,66 @@ test("two verified Bot chats read one Composio connection, stage writes and lose
   assert.deepEqual(controls.calls, ["GITHUB_GET_THE_AUTHENTICATED_USER", "GITHUB_GET_THE_AUTHENTICATED_USER"]);
 });
 
-test("Composio distinguishes a failed app list from an expired login", async (t) => {
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  await connect.begin("composio", "en");
-  const connected = await state("connected");
+test("Composio checks app list scope and distinguishes a failed list from an expired login", async (t) => {
+  const { controls, connect, status } = await signIn(t, { omitListScope: true });
+  const details = () => connect.details("composio", status.revision);
+  assert.deepEqual((await details()).apps.map(({ name }) => name), ["GitHub", "Notion"]);
+  controls.omitListScope = false;
+  for (const key of ["listProject", "listUser"]) {
+    controls[key] = "other";
+    await assert.rejects(details(), { message: "failed" });
+    delete controls[key];
+  }
+  controls.apps = ["GitHub_Projects", "composio"];
+  const run = slug => connect.read("composio", execute, action(slug));
+  for (const slug of ["GITHUB_GET_THE_AUTHENTICATED_USER", "GITHUB_PROJECTSX_CREATE", "composio_proxy_execute"]) {
+    await assert.rejects(run(slug), /CONNECT_TOOL_DENIED/);
+  }
+  await assert.rejects(run("GITHUB_PROJECTS_CREATE"), /COMPOSIO_REVIEW_REQUIRED/);
+  assert.deepEqual(controls.calls, []);
   controls.appsDown = true;
-  await assert.rejects(connect.details("composio", connected.revision), { message: "failed" });
+  await assert.rejects(details(), { message: "failed" });
   assert.equal((await connect.state("composio")).kind, "connected");
   controls.expired = true;
-  await assert.rejects(connect.details("composio", connected.revision), { message: "reauthorize" });
+  await assert.rejects(details(), { message: "reauthorize" });
   assert.equal((await connect.state("composio")).kind, "reauthorize");
 });
 
 test("failed Composio browser sign-in logs the failing stage and status without credentials", async (t) => {
   const warning = t.mock.method(console, "warn", () => {});
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  controls.failedPath = "/tool_router/session";
-  await connect.begin("composio", "en");
-  await state("failed");
+  await signIn(t, { failedPath: "/tool_router/session" }, "failed");
   const messages = warning.mock.calls.map(({ arguments: args }) => args.join(" "));
   assert.deepEqual(messages, ["[Composio] /tool_router/session: HTTP 422"]);
   assert.doesNotMatch(messages.join(" "), /fake-private-key|fake-login|private payload/);
 });
 
-test("Composio connects and reads from an unversioned Tool Router MCP URL", async (t) => {
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  controls.mcpUrl = origin + "/tool_router/trs_demo/mcp";
-  await connect.begin("composio", "en");
-  await state("connected");
-  assert.deepEqual((await connect.read("composio", readTool, {})).content, [{ type: "text", text: "demo-user" }]);
+test("Composio checks paginated tool names and schemas at an unversioned Tool Router URL", async (t) => {
+  const { connect, controls } = await signIn(t, { mcpUrl: origin + "/tool_router/trs_demo/mcp" });
+  controls.list = cursor => cursor === "second"
+    ? { tools: [{ name: readTool, inputSchema: { type: "object", required: ["query"] } }] }
+    : { tools: [], nextCursor: "second" };
+  const args = { query: "demo" };
+  await assert.rejects(connect.read("composio", "COMPOSIO_GET_TOOL_SCHEMAS", args), /CONNECT_TOOL_DENIED/);
+  await assert.rejects(connect.read("composio", readTool, {}), /CONNECT_INVALID_ARGUMENTS/);
+  assert.deepEqual((await connect.read("composio", readTool, args)).content, [{ type: "text", text: "demo-user" }]);
+  let pages = 0;
+  controls.list = () => ({ tools: [], nextCursor: ++pages <= 2 ? "repeat" : undefined });
+  await assert.rejects(connect.tools("composio"), { message: "failed" });
+  assert.equal(pages, 2);
+  assert.deepEqual(controls.calls, [readTool]);
 });
 
-test("Composio rejects MCP addresses from a different origin or session", async (t) => {
-  for (const url of [
-    "https://backend.composio.dev.example.test/tool_router/trs_demo/mcp",
-    origin + "/tool_router/trs_different/mcp",
+test("Composio rejects an untrusted MCP origin, a different session or missing approval", async (t) => {
+  for (const options of [
+    { mcpUrl: "https://backend.composio.dev.example.test/tool_router/trs_demo/mcp" },
+    { mcpUrl: origin + "/tool_router/trs_different/mcp" },
+    { noApproval: true },
   ]) {
-    await t.test(url, async (t) => {
-      const { controls, connect, state } = await fixture(t);
-      controls.linked = true;
-      controls.mcpUrl = url;
-      await connect.begin("composio", "en");
-      assert.equal((await state("failed")).saved, undefined);
-      assert.deepEqual(controls.calls, []);
-    });
+    const { controls, status } = await signIn(t, options, "failed");
+    assert.equal(status.saved, undefined, JSON.stringify(options));
+    assert.deepEqual(controls.calls, [], JSON.stringify(options));
   }
 });
-
-test("Composio lists apps when the API omits echoed project and user IDs", async (t) => {
-  const { controls, connect, state } = await fixture(t);
-  controls.linked = true;
-  controls.omitListScope = true;
-  await connect.begin("composio", "en");
-  const { revision } = await state("connected");
-  const { apps } = await connect.details("composio", revision);
-  assert.deepEqual(apps.map(({ name }) => name), ["GitHub", "Notion"]);
-  controls.omitListScope = false;
-  controls.listProject = "proj_other";
-  await assert.rejects(connect.details("composio", revision), { message: "failed" });
-});
-
-async function signIn(t, options = {}, expected = "connected") {
-  const app = await fixture(t);
-  Object.assign(app.controls, { linked: true }, options);
-  await app.connect.begin("composio", "en");
-  await app.state(expected);
-  return app;
-}
 
 test("Composio discovers connected tools and requires one owner confirmation per write", async (t) => {
   const { root, controls, connect, state } = await signIn(t, { apps: ["slack"] });
@@ -381,7 +375,7 @@ test("Composio discovers connected tools and requires one owner confirmation per
   }
   const stale = await stage();
   await connect.disconnect("composio");
-  await connect.begin("composio", "en");
+  await connect.begin("composio");
   await state("connected");
   assert.equal((await review(stale)).state, "connection_changed");
   assert.deepEqual(controls.calls, [write, write, write, write, write]);
@@ -393,11 +387,6 @@ test("Composio discovers connected tools and requires one owner confirmation per
   assert.deepEqual(controls.session.toolkits, ["github"]);
   controls.apps = [];
   assert.deepEqual(await names("a"), []);
-});
-
-test("Composio blocks execution if the session did not enable approval", async t => {
-  const { controls } = await signIn(t, { noApproval: true }, "failed");
-  assert.deepEqual(controls.calls, []);
 });
 
 test("Composio batches propagate connection and proxy failures", async t => {

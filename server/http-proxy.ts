@@ -13,9 +13,28 @@ export function proxyUrlForHttp(url: string | URL) {
   return getProxyForUrl(useHttp ? "http://" + target.hostname + ":" + (target.port || "443") : target.href);
 }
 
+export class ProxyConnectionError extends Error {
+  constructor() { super("HTTP_PROXY_CONNECTION_FAILED"); }
+}
+
+export async function proxyFetch(url: string | URL, init: RequestInit) {
+  const proxy = proxyUrlForHttp(url);
+  if (!proxy) return fetch(url, init);
+  try {
+    const transport = { dispatcher: dispatcherFor(proxy) };
+    return await fetch(url, { ...init, ...transport });
+  } catch {
+    init.signal?.throwIfAborted();
+    throw new ProxyConnectionError();
+  }
+}
+
 export function proxyHttpDispatcher(url: string | URL) {
   const proxy = proxyUrlForHttp(url);
-  if (!proxy) return;
+  return proxy ? dispatcherFor(proxy) : undefined;
+}
+
+function dispatcherFor(proxy: string) {
   const cached = agents.get(proxy);
   if (cached) return cached;
   const server = new URL(proxy);
@@ -42,10 +61,10 @@ export function proxyHttpDispatcher(url: string | URL) {
           encrypted.setTimeout(0);
           complete(null, encrypted);
         });
-        encrypted.setTimeout(15_000, () => encrypted.destroy(new Error("HTTP_PROXY_CONNECTION_FAILED")));
+        encrypted.setTimeout(15_000, () => encrypted.destroy(new ProxyConnectionError()));
       }, (error: Error) => complete(error, null));
     } });
-  } else throw new Error("HTTP_PROXY_CONNECTION_FAILED");
+  } else throw new ProxyConnectionError();
   agents.set(proxy, agent);
   return agent;
 }

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
-import { Icon, SettingsCard, SettingsRow, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsRow, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Switch, Text, View, type TextInput } from "react-native";
 import { MEMORY_CATEGORIES, skillId, type BotAgentConfig, type Memory, type MemoryCategory, type Skill, type Task } from "../shared/bots";
 import type { AssistantData, AssistantResult } from "./data";

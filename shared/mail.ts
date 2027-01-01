@@ -129,12 +129,16 @@ export const mailSnapshot = z.object({
 export const defaultMailboxIssue = z.object({
   id: z.uuid(), reason: z.enum(["disconnected", "reconnecting", "reauthorize", "send_disabled"]),
 });
+const mailBots = z.array(z.object({ id: z.string(), name: z.string() }));
+const mailUsage = z.array(z.object({ connectionId: z.uuid(), botId: z.string(), name: z.string() }));
+export type MailBot = z.infer<typeof mailBots>[number];
+export type MailUsage = z.infer<typeof mailUsage>[number];
 export const mailResponse = z.object({
   defaultMailboxIssue: defaultMailboxIssue.optional(),
   connections: z.array(mailConnection).optional(), connection: mailConnection.optional(),
   device: mailDevice.optional(), microsoftConfigured: z.boolean().optional(),
-  bots: z.array(z.object({ id: z.string(), name: z.string() })).optional(),
-  usage: z.array(z.object({ connectionId: z.uuid(), botId: z.string(), name: z.string() })).optional(),
+  bots: mailBots.optional(),
+  usage: mailUsage.optional(),
   matches: z.array(mailPreview).optional(), statuses: z.array(mailStatus).optional(), snapshot: mailSnapshot.optional(),
 });
 export type MailChange = z.infer<typeof mailChange>;
@@ -197,8 +201,8 @@ export const mailboxReview = z.object({
 });
 export const mailboxManagementReview = z.object({
   request: mailboxManage, status: z.enum(["pending", "completed", "cancelled"]),
-  connections: z.array(mailConnection), bots: z.array(z.object({ id: z.string(), name: z.string() })),
-  usage: z.array(z.object({ connectionId: z.uuid(), botId: z.string(), name: z.string() })),
+  connections: z.array(mailConnection), bots: mailBots,
+  usage: mailUsage,
   microsoftConfigured: z.boolean(),
 });
 

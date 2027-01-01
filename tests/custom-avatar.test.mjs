@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PNG } from "pngjs";
 import { createStore } from "../server/store.ts";
-import { avatarDimensions, parseAvatar } from "../shared/avatar.ts";
+import { avatarChange, avatarDimensions, libraryAvatar, parseAvatar, staticLayers } from "../shared/avatar.ts";
+import { tempDir } from "./fixtures/temp-dir.mjs";
 
 const face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const range = [-10, 10];
@@ -29,8 +30,7 @@ test("avatar accepts layered and single-face packs and rejects unsafe input", ()
 });
 
 test("avatar lifecycle isolates Bot files, checks revisions, preserves profile on failure and retains originals", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bots-avatar-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const bot = await store.create({ name: "Kit" }, { avatar: { expected: null, file } });
   const expected = bot.avatar.revision;
@@ -63,8 +63,7 @@ test("optional idle pose, lock parameters, data limits and animation checks", ()
 });
 
 test("a damaged optional layer cannot replace a valid avatar, and a stale preset edit conflicts", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bots-avatar-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const bot = await store.update("primary", {}, { expected: null, file });
   const expected = bot.avatar.revision;
@@ -78,14 +77,12 @@ test("a damaged optional layer cannot replace a valid avatar, and a stale preset
 });
 
 test("static avatars use the supplied composite or preserve back-to-front layer order", async () => {
-  const { staticLayers } = await import("../shared/avatar.ts");
   assert.deepEqual(staticLayers({ face, flat: "flat" }), ["flat"]);
   assert.deepEqual(staticLayers({ face, hair: "hair", eyes: "eyes", back: "back" }), ["back", face, "eyes", "hair"]);
 });
 
 test("uploaded originals survive cancellation, same-name uploads, Bot deletion and restart", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "bots-library-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   await assert.rejects(store.uploadAvatar({ ...file, json: "{}" }), /AVATAR_INVALID/);
   const first = await store.uploadAvatar(file);
@@ -103,9 +100,7 @@ test("uploaded originals survive cancellation, same-name uploads, Bot deletion a
 });
 
 test("shared artwork has independent Bot colors, preserves eyes and restores its original", async (t) => {
-  const { PNG } = await import("pngjs");
-  const root = await mkdtemp(join(tmpdir(), "bots-colors-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const store = createStore(root);
   const json = JSON.stringify({ ...pack, layers: { face, eyes: face, flat: face } });
   const { id: source } = await store.uploadAvatar({ ...file, json });
@@ -122,9 +117,7 @@ test("shared artwork has independent Bot colors, preserves eyes and restores its
 });
 
 test("existing saved avatars enter the library before switching to a preset", async (t) => {
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const root = await mkdtemp(join(tmpdir(), "bots-legacy-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDir(t);
   const revision = crypto.randomUUID();
   const bot = await createStore(root).get("primary");
   await mkdir(join(root, "avatars"));
@@ -137,7 +130,6 @@ test("existing saved avatars enter the library before switching to a preset", as
 });
 
 test("library entries only expose embedded PNG thumbnails and colors must be six-digit hex", async () => {
-  const { avatarChange, libraryAvatar } = await import("../shared/avatar.ts");
   const id = crypto.randomUUID();
   assert.equal(libraryAvatar.safeParse({ id, name: file.name, thumbnail: "https://example.com/icon.png" }).success, false);
   assert.equal(avatarChange.safeParse({ expected: null, source: id, tint: "#FFFFFF" }).success, true);

@@ -1,12 +1,13 @@
 import { decode as decodeQuotedPrintable } from "libqp";
 import { filename, readBytes, type FilePart } from "./mail-attachments.ts";
-import { ImapFlow } from "#server-dependencies";
-import type { FetchMessageObject, MessageStructureObject } from "imapflow";
+import { mailSdk } from "#server-dependencies";
+import type { FetchMessageObject, ImapFlow, MessageStructureObject } from "imapflow";
 import type { MailEndpoint, MailHeader } from "../shared/mail.ts";
 import { bodyLimit, visibleMailText } from "./mail-content.ts";
 import { mailProxy } from "./mail-proxy.ts";
 
 export function imapClient(endpoint: MailEndpoint) {
+  const { ImapFlow } = mailSdk();
   const client = new ImapFlow({
     host: endpoint.host, port: endpoint.port, secure: endpoint.tls === "implicit",
     proxy: mailProxy(endpoint),

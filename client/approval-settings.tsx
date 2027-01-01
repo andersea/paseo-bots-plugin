@@ -16,6 +16,10 @@ import { Field, ModalText, Muted, row, wrapRow, SettingsTabs, ModalLoading } fro
 type GeneralValues = z.output<typeof approvalSettings.schema>;
 
 const readApprovals = settingsRpc(approvalSettings.id).read;
+const chatToggles = [
+  { key: "meetings", hint: "meetingsHint" },
+  { key: "chatMail", hint: "chatMailHint" },
+] as const;
 const approvalToggles = [
   { key: "approveTaskChanges", hint: "approveTaskChangesHint" },
   { key: "approveMcpChanges", hint: "approveMcpChangesHint" },
@@ -146,14 +150,14 @@ function GeneralSettings({ theme, layout, host, data }: PluginSurfaceProps & { d
         <View style={{ marginStart: "auto" }}><Muted theme={theme}>{context.length} / {globalContextLimit}</Muted></View>
       </View>
     </View>
-    <SettingsSection title={t("approvals")}>
-      <Muted theme={theme}>{t("approvalScope")}</Muted>
-      <SettingsCard>
-        {approvalToggles.map(({ key, hint }) => <SettingsSwitch key={key} label={t(key)}
-          hint={t(hint)} value={values[key]}
-          onValueChange={(value) => edit({ [key]: value })} />)}
-      </SettingsCard>
-    </SettingsSection>
+    {([["chatFeatures", chatToggles], ["approvals", approvalToggles]] as const).map(([title, toggles]) =>
+      <SettingsSection key={title} title={t(title)}>
+        {title === "approvals" && <Muted theme={theme}>{t("approvalScope")}</Muted>}
+        <SettingsCard>
+          {toggles.map(({ key, hint }) => <SettingsSwitch key={key} label={t(key)}
+            hint={t(hint)} value={values[key]} onValueChange={(value) => edit({ [key]: value })} />)}
+        </SettingsCard>
+      </SettingsSection>)}
     <SettingsSection title={t("memory")}>
       <SettingsCard>
         <SettingsSwitch label={t("autoExtractMemories")} hint={t("autoExtractHint")} value={values.autoExtractMemories}

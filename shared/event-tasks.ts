@@ -54,4 +54,3 @@ export type EventTask = z.infer<typeof eventTask>;
 export type EventTaskConfig = z.infer<typeof eventTaskConfig>;
 export type EventTaskMutation = z.infer<typeof eventTaskMutation>;
 export type EventTaskReview = z.infer<typeof eventTaskReview>;
-export type EventConnection = z.infer<typeof eventConnection>;

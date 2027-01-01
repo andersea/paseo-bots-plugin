@@ -1,92 +1,93 @@
-# 使用 Paseo Bots 邮箱
+<a id="使用-paseo-bots-邮箱"></a>
 
-**打开 Bot 聊天，用一句话就可以发起邮箱配置或创建来信事件。** Bot 会补问缺少的信息，并发出配置卡。你在卡片里完成授权、核对配置，再确认。邮箱在当前 Paseo 宿主连接一次，即可按需授权给多个 Bot。
+# Email in Paseo Bots
 
-## 从聊天开始
+Connect once on the Paseo host. **Bots on that host share connected mailboxes.** Under **Settings → Plugins → Paseo Bots → General → Chat features**, **Email in chat** is on by default. Turning it off leaves existing automations and queued messages running.
 
-| 你想做什么 | 可以直接对 Bot 说 |
+<a id="从聊天开始"></a>
+
+## Start in chat
+
+Ask in your Bot’s main chat. Enter credentials only on the setup card or the provider’s sign-in page. Confirm the mailbox, folder, filters and instructions before enabling an event.
+
+- “Help me connect my Outlook mailbox, work@example.com.”
+- “Rename my work mailbox to Accounting.”
+- “Notify me when billing@example.com sends mail with ‘invoice’ in the subject to the Accounting inbox.”
+- “When an invoice arrives, draft a forward to finance@example.com with the invoice month at the top.”
+
+<a id="在设置里连接邮箱"></a>
+
+## Connect a mailbox in settings
+
+Open **Settings → Plugins → Paseo Bots → Connect apps → Email → Connect email**. Enter your address, check the provider and wait for verification after sign-in. Select Microsoft 365 manually for a custom domain if needed.
+
+![Connected accounts and their status](assets/email/mail-settings.png)
+
+| Provider | What to enter |
 | --- | --- |
-| 连接邮箱 | 「帮我连接一个 Outlook 邮箱，地址是 work@example.com。」 |
-| 改名称或权限 | 「把工作邮箱改名为对账邮箱，允许日报 Bot 搜索和读取它的收件箱。」 |
-| 配置来信事件 | 「监听对账邮箱的收件箱，billing@example.com 发来主题含『发票』的邮件时通知我。」 |
-| 配置来信转发 | 「对账邮箱收到发票时，草拟一封转发给 finance@example.com 的邮件，等我审核。」 |
+| Outlook.com or Microsoft 365 | Enter the device code shown by Paseo on Microsoft’s sign-in page. |
+| Gmail or iCloud Mail | Generate an app password in your provider’s account settings. |
+| QQ Mail or 163 Mail | Enable IMAP and SMTP, then generate a client authorization code. |
+| Other IMAP accounts | Enter the IMAP host, port and credentials. Configure SMTP to send mail. |
 
-连接时，在配置卡或邮箱服务商的登录页完成授权。创建事件时，检查卡片上的邮箱、文件夹、筛选条件和执行内容，确认后才开始监听。每次转发都会出现一张发信审核卡，确认后才发送。
+![Email address, provider and IMAP settings](assets/email/mail-connect.png)
 
-## 在设置里连接邮箱
+### Outlook.com and Microsoft 365
 
-![邮箱管理列表，展示服务商图标、连接和监听状态，以及右侧的编辑入口](assets/email/mail-settings.png)
+Before starting the Paseo daemon, set `PASEO_BOTS_MICROSOFT_CLIENT_ID` in its environment. Use the application ID of an Entra public client supporting personal and organizational accounts with public client flows enabled. Device sign-in uses global Microsoft endpoints and needs no client secret.
 
-1. 打开 **设置 → 插件 → Paseo Bots → 连接应用 → 邮箱**。「基础」页签保留聊天审批和记忆设置。
-2. 选择 **连接邮箱**，输入邮箱地址并确认服务商。常见服务商会填好连接预设。使用自定义域名的 Microsoft 365 账号时，可手动选择 Microsoft 365。
-3. 按服务商提示完成授权，再等待 Paseo 验证连接。
+Sign-in requests `User.Read`, `Mail.Read` and `offline_access`. Grant `Mail.Send` separately to send, and `Mail.ReadWrite` to mark messages as read or move them to Trash.
 
-![连接邮箱表单，显示邮箱地址、服务商及 IMAP 设置](assets/email/mail-connect.png)
+<a id="在设置里授权-bot"></a>
 
-| 邮箱 | 连接时怎么做 |
-| --- | --- |
-| Outlook.com、Microsoft 365 | 打开微软登录页，输入 Paseo 显示的设备代码并授权。宿主需配置支持个人和组织账号的 Entra 公共客户端 ID。 |
-| Gmail、iCloud Mail | 打开服务商的账号设置生成应用专用密码，然后填回 Paseo。 |
-| QQ 邮箱、163 邮箱 | 在邮箱设置开启 IMAP 和 SMTP，生成客户端授权码，然后填回 Paseo。 |
-| 其他 IMAP 邮箱 | 填写 IMAP 服务器、端口和专用凭据。需要发送邮件时，另配置 SMTP。 |
+## Set review rules
 
-## 在设置里授权 Bot
+Open the account’s **Manage → Account actions**. Choose **Enable sending** or **Authorize mail changes** when the provider requires it. Under **Skip review**, choose a Bot and the actions it may perform without confirmation. These settings apply to this mailbox only.
 
-在 **邮箱管理** 列表找到对应邮箱，点击右侧的铅笔图标 **管理**，展开 **Bot 授权**。选择 Bot 和文件夹，勾选所需能力后保存。一个邮箱可以给多个 Bot 不同的文件夹和能力。
+By default, only marking specific messages as read skips review. Bulk changes, moving mail to Trash and sending require confirmation. Chat, scheduled tasks and email events have separate sending exemptions. **Messages with attachments always require confirmation.**
 
-| 要做的事 | 勾选的权限 |
-| --- | --- |
-| 配置来信事件 | 用作事件来源 |
-| 在聊天里找信或读正文 | 搜索与读取 |
-| 把未读邮件批量标为已读 | 标记已读 |
-| 删除邮件（移到废纸篓） | 移到废纸篓 |
-| 发信或转发 | 发信，并在邮箱管理里完成该账号的 **授权发信** |
+![Mailbox settings for a Bot](assets/email/mail-permissions.png)
 
-如果给微软邮箱开通 **标记已读** 或 **移到废纸篓** 时出现 **授权修改邮件**，在微软页面同意权限后回到 Paseo 完成保存。
+<a id="在聊天里管理邮件"></a>
 
-![Bot 授权区可选择文件夹和具体邮件操作](assets/email/mail-permissions.png)
+## Manage mail in chat
 
-## 在聊天里管理邮件
+Specify the mailbox and folder when more than one matches. Search and reading work without an event task.
 
-在已授权的 Bot 会话里，可以直接说：
+- “Find invoices from the last seven days in Accounting. Read and summarize the newest one.” Reading leaves the unread flag unchanged.
+- “Move that message to Trash.” Check the folder, sender, subject and date on the review card.
+- “Mark all unread messages in this inbox as read.” Check the preview count. Messages stay in the folder and later arrivals are excluded.
 
-- 「找一下对账邮箱最近七天主题带发票的邮件，再读最新一封。」
-- 「把刚才那封邮件移到废纸篓。」每次删除都要审核。核对卡片上的邮箱、文件夹、发件人、主题和日期，再点 **移到废纸篓**。
-- 「清空收件箱。」Bot 按批量标记已读处理。确认卡显示邮箱、文件夹和本次未读数量，邮件仍留在收件箱。之后到达的新邮件不计入这一批。
+<a id="设置默认邮箱"></a>
 
-如果有多个可用邮箱，先选择本次操作的邮箱和文件夹。批量标记完成后，结果卡显示已标记、跳过和失败的数量。
+## Choose a default sender
 
-## 设置默认邮箱
+Under **Bot settings → Role → Default mailbox**, choose an account with sending enabled. Without a default, choose on the review card. Naming a unique sender can prefill it. If the default is unavailable, reconnect or choose another. Changing or clearing the default invalidates pending drafts. Searches and events keep their own mailbox and folder.
 
-打开 **Bot 设置 → 角色**，在角色指令下方选择可选的 **默认邮箱**，然后保存。下拉列表显示已连接且当前 Bot 有发信权限的邮箱。字段旁的 Info 图标有使用说明。
+![Default mailbox in the Bot’s role settings](assets/email/default-mailbox.png)
 
-![Bot 设置的角色页，展开默认邮箱说明，展示未设置状态](assets/email/default-mailbox.png)
+<a id="发信和审核邮件操作"></a>
 
-Bot 发信时优先使用这个邮箱，未设置时由你在审核卡选择本次发件邮箱。若你已明确指定一个匹配的可用邮箱，审核卡会预填，仍可改选。默认邮箱不可用时，到「邮箱管理」重连或恢复权限，也可以在「角色」页重新选择。搜索邮件和来信事件仍使用各自选定的邮箱和文件夹。
+## Review a send or change
 
-## 发信和审核邮件操作
+> Email this week’s progress to team@example.com.
 
-Bot 根据本次指令和任务上下文确定收件人，生成主题和正文。比如在聊天里说「把本周进度整理成邮件发给 team@example.com」，也可以在定时任务里写明如何确定收件人和要发送的内容。信息不足时，补充所需信息再审核草稿。
+1. Check the sender, all recipients, subject, body and attachments. Find scheduled and event drafts in the Bot’s main chat. For changes to existing mail, verify the mailbox and selected messages.
+2. Confirm this operation only, or cancel and request a new draft. A pending card has not run yet.
+3. Check the result. Mail changes report processed, skipped and failed counts. Provider acceptance does not guarantee delivery. For a partial submission, check how many recipients were accepted. If the outcome is unknown, inspect Sent, the source folder or Trash before retrying.
 
-普通聊天、定时任务和来信转发每次发信都要审核，即使已设置默认邮箱。邮箱服务商授权让 Paseo 能连接账号并执行相应能力，Bot 授权决定哪些 Bot 可以发起操作。审核卡上的确认只批准当前这一次发信或删除。
+<a id="在设置里配置来信事件"></a>
 
-1. 打开 Bot 会话里的审核卡。发信时，如果卡片要求选择发件邮箱，先选好本次使用的邮箱，再核对发件邮箱、全部收件人、主题和正文。删信时核对将移到废纸篓的邮件。
-2. 确认或取消。如果要改收件人、内容或删除目标，先取消当前操作，再请 Bot 生成新的审核卡。设置、更换或清除默认邮箱后，之前的待发送草稿会失效，请 Bot 重新生成。
-3. 在同一张卡上查看实际结果。**待审核**时操作尚未执行，确认后会显示 **执行中**。看到 **邮箱服务已接受提交** 时，服务商已接收发送请求。若显示 **部分提交**，卡片会列出服务商已接受的收件人数。删除完成时，卡片显示已移到废纸篓、跳过和失败的数量。
+## Set up incoming mail events
 
-卡片显示失败时，查看原因再决定是否重试。若状态未知，先到邮箱服务商检查实际状态。发信查看「已发送」，删除查看原文件夹和废纸篓。核实后再决定是否发起新的操作。
+1. Open **Bot settings → Tasks → Event tasks → Create event task**. Choose **Email**, a mailbox and a folder.
+2. Under **Filter email**, set sender, subject or body conditions. Use **Preview matches** to check recent mail.
+3. Describe the task, including any forwarding recipient. Check the model and permissions under **Run settings**, then **Save and enable**.
 
-## 在设置里配置来信事件
+![Mailbox and folder in an email event task](assets/email/event-form.png)
 
-1. 打开 **Bot 设置 → 任务 → 事件任务 → 创建事件任务**。
-2. 来源选 **邮箱**，再选已授权的邮箱和文件夹。列表里找不到邮箱时，先到插件的「邮箱管理」添加邮箱或授予事件权限。
-3. 展开 **筛选邮件**，设置发件人、主题、正文等条件，再点 **预览匹配** 用近期邮件核对规则。
-4. 填写 **执行内容**。展开 **运行设置** 检查模型和权限，再点 **保存并启用**。
+<a id="查看连接状态"></a>
 
-![事件任务编辑区仅选择已授权的邮箱和文件夹](assets/email/event-form.png)
+## Check connection status
 
-需要转发时，在 **执行内容** 里说明何时转发、如何确定收件人以及要附带的说明。比如「收到发票后，将当前来信转发给 finance@example.com，并在正文开头注明发票月份」。每次转发都会生成一张发信审核卡，确认后才发送。
-
-## 查看连接状态
-
-在邮箱管理里查看连接状态。需要重新授权时，打开对应邮箱并重连。连接正常时，可查看实时监听或定期同步方式及最近同步时间。重连或待授权时，列表优先显示当前连接问题。普通聊天的搜信和读信可以在没有事件任务时使用。
+In **Connect apps → Email**, check the account’s connection, listening or polling status and last sync. Use **Manage → Account actions → Reconnect email** if authorization expires.

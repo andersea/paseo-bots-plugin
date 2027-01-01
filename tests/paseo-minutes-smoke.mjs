@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
-import { createOwnerIpcClient } from "../server/schedules.ts";
-import { execCommand } from "@getpaseo/plugin/server";
+import { createLocalClient } from "../server/schedules.ts";
 
-assert.ok(process.env.PASEO_HOME, "Set PASEO_HOME to the isolated replay host");
-const { listen, home, ownerEndpoint } = JSON.parse((await execCommand("paseo", ["daemon", "status", "--json"])).stdout);
-assert.match(listen, /^127\.0\.0\.1:/u);
-const client = (ownerEndpoint ? createOwnerIpcClient : createHostClient)(ownerEndpoint ?? listen, {
-  clientId: randomUUID(), clientType: "cli", reconnect: { enabled: false },
-  localCredential: ownerEndpoint ? undefined
-    : async () => (await readFile(join(home, "local-credential"), "utf8").catch(() => "")).trim() || undefined,
-});
+const home = process.env.PASEO_HOME;
+assert.ok(home, "Set PASEO_HOME to the isolated test host");
+const client = await createLocalClient(home);
 const call = (method, input) => client.invokePluginRpc("personal-assistants", method, input);
 const meeting = (agentId, input) => call("bot-minutes-meeting", { agentId, ...input });
 const connect = (action) => call("connect-apps", { action, app: "minutes", ...(action === "begin" && { locale: "en" }) });
@@ -57,7 +49,7 @@ try {
     console.log("PASS saved zh recognition and simplified output survived plugin reload");
   }
   assert.equal((await paseo.agents.ref(first.agentId).refresh()).agent.archivedAt, null);
-  await writeFile(new URL("demo-bots.json", "file://" + home + "/"), JSON.stringify(bots));
+  await writeFile(join(home, "demo-bots.json"), JSON.stringify(bots));
   console.log("PASS replay-only draft publication and cross-chat RPC isolation on the isolated host");
 } finally {
   await client.close();
